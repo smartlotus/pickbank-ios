@@ -2,12 +2,12 @@
   "schema_version": 1,
   "project_id": "fe993458df174cb99c5eda20a7b35753",
   "coordinator": "coordinator",
-  "main_branch": "ops/cardex-openrouter",
+  "main_branch": "main",
   "sync": {
     "auto": true,
     "authorization": "用户全局 AGENTS.md 2026-10-09 指示在已有项目仓库备份任务分支，主线合并、部署和发布另需授权",
     "remote": "origin",
-    "create_private": true,
-    "repo": null
+    "create_private": false,
+    "repo": "smartlotus/pickbank-ios"
   }
 }

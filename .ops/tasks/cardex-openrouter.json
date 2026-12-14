@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "project_id": "fe993458df174cb99c5eda20a7b35753",
+  "id": "cardex-openrouter",
+  "title": "PickBank 原生卡藏、钱包联动与 OpenRouter 免费问账",
+  "paths": [
+    "Sources/PickBankCore",
+    "Sources/PickBankUI/Features",
+    "Sources/PickBankUI/State",
+    "Sources/PickBankUI/Navigation",
+    "Sources/PickBankUI/DesignSystem",
+    "Sources/PickBankUI/Platform",
+    "Sources/PickBankUI/Resources/Cardex",
+    "Sources/PickBankPreviewApp",
+    "Tests",
+    "Package.swift",
+    "App",
+    "PickBank.xcodeproj",
+    "scripts",
+    "docs",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md",
+    ".gitignore"
+  ],
+  "lane": "serial",
+  "resources": [],
+  "depends": [],
+  "acceptance": [
+    "保留离线账本及旧备份，免费路由与数据范围可测，卡藏和钱包记账联动，iPhone/iPad 原生编译和测试通过"
+  ],
+  "branch": "ops/cardex-openrouter",
+  "state": "planned",
+  "claimed": false,
+  "agent": null,
+  "session": null,
+  "revision": 1,
+  "handoff": null,
+  "updated_at": "2026-12-14T15:13:26+00:00"
+}

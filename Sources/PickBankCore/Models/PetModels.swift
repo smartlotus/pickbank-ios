@@ -451,6 +451,14 @@ public struct PetSlotState: Codable, Sendable, Hashable {
         self.unlockedSlots = max(1, unlockedSlots)
         self.qualifiedPetIds = qualifiedPetIds
     }
+
+    enum CodingKeys: String, CodingKey { case unlockedSlots, qualifiedPetIds }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(unlockedSlots, forKey: .unlockedSlots)
+        try container.encode(qualifiedPetIds.sorted(), forKey: .qualifiedPetIds)
+    }
 }
 
 public enum CustomActionRole: String, Codable, Sendable, CaseIterable, Hashable {

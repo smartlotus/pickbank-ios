@@ -64,6 +64,7 @@ public actor PickBankStore {
 
     private static func bootstrapSchema(db: OpaquePointer) throws {
         let sql = """
+        PRAGMA busy_timeout = 4000;
         PRAGMA foreign_keys = ON;
         PRAGMA journal_mode = WAL;
 
@@ -86,7 +87,8 @@ public actor PickBankStore {
             icon TEXT NOT NULL,
             initial_balance_cents INTEGER NOT NULL DEFAULT 0,
             is_default INTEGER NOT NULL DEFAULT 0,
-            sort_order INTEGER NOT NULL DEFAULT 0
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            card_design_id TEXT
         );
 
         CREATE TABLE IF NOT EXISTS tags (
@@ -113,6 +115,7 @@ public actor PickBankStore {
         CREATE INDEX IF NOT EXISTS idx_tx_created_at ON transactions(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_tx_type ON transactions(type, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_tx_cat ON transactions(category_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_tx_wallet ON transactions(wallet_id, created_at DESC);
 
         CREATE TABLE IF NOT EXISTS budgets (
             id TEXT PRIMARY KEY,
@@ -155,6 +158,13 @@ public actor PickBankStore {
         );
         """
         try exec(db: db, sql: sql)
+        // v2 migration for databases created before Cardex visual bindings existed.
+        try withTransaction(db: db) {
+            let walletColumns = try tableColumns(db: db, table: "wallets")
+            if !walletColumns.contains("card_design_id") {
+                try exec(db: db, sql: "ALTER TABLE wallets ADD COLUMN card_design_id TEXT")
+            }
+        }
     }
 
     private static func seedDefaultsIfNeeded(db: OpaquePointer, encoder: JSONEncoder, decoder: JSONDecoder) throws {
@@ -236,6 +246,7 @@ public actor PickBankStore {
     }
 
     public func replaceAll(with snapshot: PickBankLedgerSnapshot) throws {
+        try snapshot.validateForStorage()
         let db = try requireDB()
         try Self.withTransaction(db: db) {
             try Self.exec(db: db, sql: """
@@ -274,25 +285,14 @@ public actor PickBankStore {
             }
             try Self.saveBlob(db: db, key: "pet_state", value: snapshot.petState, encoder: encoder)
             try Self.saveBlob(db: db, key: "app_preferences", value: snapshot.preferences, encoder: encoder)
+            try markDirty()
         }
-        try markDirty()
     }
 
     // MARK: - Transactions (with Permanent Category Snapshot)
 
     public func insertTransaction(_ tx: TransactionRecord) throws -> TransactionRecord {
-        let db = try requireDB()
-        var resolved = tx
-        let categories = try fetchAllCategories(db: db)
-        let catMap = Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0) })
-        if let cid = resolved.categoryId, let cat = catMap[cid] {
-            resolved.categoryNameSnapshot = cat.name
-        } else if resolved.categoryNameSnapshot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            resolved.categoryNameSnapshot = "未分类"
-        }
-        try Self.upsertTransactionRow(db: db, tx: resolved, encoder: encoder)
-        try markDirty()
-        return resolved
+        try insertTransactions([tx])[0]
     }
 
     public func insertTransactions(_ items: [TransactionRecord]) throws -> [TransactionRecord] {
@@ -310,8 +310,8 @@ public actor PickBankStore {
                 try Self.upsertTransactionRow(db: db, tx: item, encoder: encoder)
                 saved.append(item)
             }
+            if !items.isEmpty { try markDirty() }
         }
-        if !items.isEmpty { try markDirty() }
         return saved
     }
 
@@ -322,12 +322,7 @@ public actor PickBankStore {
     }
 
     public func deleteTransaction(id: String) throws {
-        let db = try requireDB()
-        try Self.withPrepared(db: db, sql: "DELETE FROM transactions WHERE id = ?") { stmt in
-            Self.bindText(stmt, index: 1, value: id)
-            try Self.stepDone(stmt, db: db)
-        }
-        try markDirty()
+        try deleteTransactions(ids: [id])
     }
 
     public func deleteTransactions(ids: [String]) throws {
@@ -340,8 +335,8 @@ public actor PickBankStore {
                     try Self.stepDone(stmt, db: db)
                 }
             }
+            try markDirty()
         }
-        try markDirty()
     }
 
     // MARK: - Categories (Archive + Restore + Delete Forever + Active Reorder)
@@ -378,8 +373,10 @@ public actor PickBankStore {
             createdAt: now,
             updatedAt: now
         )
-        try Self.upsertCategoryRow(db: db, category: cat)
-        try markDirty()
+        try Self.withTransaction(db: db) {
+            try Self.upsertCategoryRow(db: db, category: cat)
+            try markDirty()
+        }
         return cat
     }
 
@@ -402,8 +399,8 @@ public actor PickBankStore {
                 Self.bindText(stmt, index: 2, value: id)
                 try Self.stepDone(stmt, db: db)
             }
+            try markDirty()
         }
-        try markDirty()
     }
 
     public func archiveCategory(id: String) throws {
@@ -411,9 +408,11 @@ public actor PickBankStore {
         guard var cat = try fetchAllCategories(db: db).first(where: { $0.id == id }) else { return }
         cat.isArchived = true
         cat.updatedAt = PickBankClock.nowMs()
-        try Self.upsertCategoryRow(db: db, category: cat)
-        try renumberActiveCategories(kind: cat.type)
-        try markDirty()
+        try Self.withTransaction(db: db) {
+            try Self.upsertCategoryRow(db: db, category: cat)
+            try renumberActiveCategories(kind: cat.type)
+            try markDirty()
+        }
     }
 
     public func restoreCategory(id: String) throws {
@@ -424,9 +423,11 @@ public actor PickBankStore {
         cat.isArchived = false
         cat.sortOrder = maxActive + 1
         cat.updatedAt = PickBankClock.nowMs()
-        try Self.upsertCategoryRow(db: db, category: cat)
-        try renumberActiveCategories(kind: cat.type)
-        try markDirty()
+        try Self.withTransaction(db: db) {
+            try Self.upsertCategoryRow(db: db, category: cat)
+            try renumberActiveCategories(kind: cat.type)
+            try markDirty()
+        }
     }
 
     /// Permanently deletes a category. Existing transactions preserve `categoryNameSnapshot`.
@@ -445,8 +446,8 @@ public actor PickBankStore {
                 Self.bindText(stmt, index: 1, value: id)
                 try Self.stepDone(stmt, db: db)
             }
+            try markDirty()
         }
-        try markDirty()
     }
 
     public func reorderActiveCategories(kind: CategoryKind, orderedIds: [String]) throws {
@@ -463,8 +464,8 @@ public actor PickBankStore {
                     byId[id] = cat
                 }
             }
+            try markDirty()
         }
-        try markDirty()
     }
 
     private func renumberActiveCategories(kind: CategoryKind) throws {
@@ -490,46 +491,54 @@ public actor PickBankStore {
                 }
             }
             try Self.upsertBudgetRow(db: db, budget: budget)
+            try markDirty()
         }
-        try markDirty()
     }
 
     public func deleteBudget(id: String) throws {
         let db = try requireDB()
-        try Self.withPrepared(db: db, sql: "DELETE FROM budgets WHERE id = ?") { stmt in
-            Self.bindText(stmt, index: 1, value: id)
-            try Self.stepDone(stmt, db: db)
+        try Self.withTransaction(db: db) {
+            try Self.withPrepared(db: db, sql: "DELETE FROM budgets WHERE id = ?") { stmt in
+                Self.bindText(stmt, index: 1, value: id)
+                try Self.stepDone(stmt, db: db)
+            }
+            try markDirty()
         }
-        try markDirty()
     }
 
     public func setCategoryMonthlyLimit(categoryId: String, monthlyLimitCents: Int64?) throws {
         let db = try requireDB()
-        if let cents = monthlyLimitCents, cents > 0 {
-            let now = PickBankClock.nowMs()
-            try Self.upsertCategoryLimitRow(db: db, limit: CategoryMonthlyLimitRecord(categoryId: categoryId, monthlyLimitCents: cents, createdAt: now, updatedAt: now))
-        } else {
-            try Self.withPrepared(db: db, sql: "DELETE FROM category_monthly_limits WHERE category_id = ?") { stmt in
-                Self.bindText(stmt, index: 1, value: categoryId)
-                try Self.stepDone(stmt, db: db)
+        try Self.withTransaction(db: db) {
+            if let cents = monthlyLimitCents, cents > 0 {
+                let now = PickBankClock.nowMs()
+                try Self.upsertCategoryLimitRow(db: db, limit: CategoryMonthlyLimitRecord(categoryId: categoryId, monthlyLimitCents: cents, createdAt: now, updatedAt: now))
+            } else {
+                try Self.withPrepared(db: db, sql: "DELETE FROM category_monthly_limits WHERE category_id = ?") { stmt in
+                    Self.bindText(stmt, index: 1, value: categoryId)
+                    try Self.stepDone(stmt, db: db)
+                }
             }
+            try markDirty()
         }
-        try markDirty()
     }
 
     public func upsertRecurringRule(_ rule: RecurringRuleRecord) throws {
         let db = try requireDB()
-        try Self.upsertRecurringRuleRow(db: db, rule: rule)
-        try markDirty()
+        try Self.withTransaction(db: db) {
+            try Self.upsertRecurringRuleRow(db: db, rule: rule)
+            try markDirty()
+        }
     }
 
     public func deleteRecurringRule(id: String) throws {
         let db = try requireDB()
-        try Self.withPrepared(db: db, sql: "DELETE FROM recurring_rules WHERE id = ?") { stmt in
-            Self.bindText(stmt, index: 1, value: id)
-            try Self.stepDone(stmt, db: db)
+        try Self.withTransaction(db: db) {
+            try Self.withPrepared(db: db, sql: "DELETE FROM recurring_rules WHERE id = ?") { stmt in
+                Self.bindText(stmt, index: 1, value: id)
+                try Self.stepDone(stmt, db: db)
+            }
+            try markDirty()
         }
-        try markDirty()
     }
 
     @discardableResult
@@ -546,15 +555,17 @@ public actor PickBankStore {
             for rule in result.updatedRules {
                 try Self.upsertRecurringRuleRow(db: db, rule: rule)
             }
+            try markDirty()
         }
-        try markDirty()
         return result.generatedTransactions
     }
 
     public func upsertWallet(_ wallet: WalletAccount) throws {
         let db = try requireDB()
-        try Self.upsertWalletRow(db: db, wallet: wallet)
-        try markDirty()
+        try Self.withTransaction(db: db) {
+            try Self.upsertWalletRow(db: db, wallet: wallet)
+            try markDirty()
+        }
     }
 
     public func ensureTags(names: [String]) throws -> [String] {
@@ -562,20 +573,22 @@ public actor PickBankStore {
         var existing = try fetchAllTags(db: db)
         var ids: [String] = []
         var changed = false
-        for raw in names {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if let hit = existing.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-                ids.append(hit.id)
-            } else {
-                let tag = TagRecord(name: trimmed)
-                try Self.upsertTagRow(db: db, tag: tag)
-                existing.append(tag)
-                ids.append(tag.id)
-                changed = true
+        try Self.withTransaction(db: db) {
+            for raw in names {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if let hit = existing.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                    ids.append(hit.id)
+                } else {
+                    let tag = TagRecord(name: trimmed)
+                    try Self.upsertTagRow(db: db, tag: tag)
+                    existing.append(tag)
+                    ids.append(tag.id)
+                    changed = true
+                }
             }
+            if changed { try markDirty() }
         }
-        if changed { try markDirty() }
         return ids
     }
 
@@ -617,43 +630,71 @@ public actor PickBankStore {
 
     public func loadPetState() throws -> PetStateBundle {
         let db = try requireDB()
-        if let json = try Self.getBlob(db: db, key: "pet_state"),
-           let data = json.data(using: .utf8),
-           let parsed = try? decoder.decode(PetStateBundle.self, from: data) {
-            return parsed
-        }
-        return PetStateBundle()
+        guard let json = try Self.getBlob(db: db, key: "pet_state") else { return PetStateBundle() }
+        return try decoder.decode(PetStateBundle.self, from: Data(json.utf8))
     }
 
     public func savePetState(_ petState: PetStateBundle) throws {
         let db = try requireDB()
-        try Self.saveBlob(db: db, key: "pet_state", value: petState, encoder: encoder)
-        try markDirty()
+        try Self.withTransaction(db: db) {
+            try Self.saveBlob(db: db, key: "pet_state", value: petState, encoder: encoder)
+            try markDirty()
+        }
     }
 
     public func loadPreferences() throws -> AppPreferences {
         let db = try requireDB()
-        if let json = try Self.getBlob(db: db, key: "app_preferences"),
-           let data = json.data(using: .utf8),
-           let parsed = try? decoder.decode(AppPreferences.self, from: data) {
-            return parsed
-        }
-        return AppPreferences()
+        guard let json = try Self.getBlob(db: db, key: "app_preferences") else { return AppPreferences() }
+        return try decoder.decode(AppPreferences.self, from: Data(json.utf8))
     }
 
     public func savePreferences(_ prefs: AppPreferences) throws {
         let db = try requireDB()
-        try Self.saveBlob(db: db, key: "app_preferences", value: prefs, encoder: encoder)
+        try Self.withTransaction(db: db) {
+            try Self.saveBlob(db: db, key: "app_preferences", value: prefs, encoder: encoder)
+            try markDirty()
+        }
+    }
+
+    @discardableResult
+    public func editPreferences(_ edit: @Sendable (inout AppPreferences) throws -> Void) throws -> AppPreferences {
+        var preferences = try loadPreferences()
+        try edit(&preferences)
+        try savePreferences(preferences)
+        return preferences
+    }
+
+    /// A design can move between wallets without moving any ledger rows.
+    @discardableResult
+    public func setCardDesign(_ designID: String?, walletID: String, newWalletName: String? = nil) throws -> [WalletAccount] {
+        let db = try requireDB()
+        var wallets = try fetchAllWallets(db: db)
+        if let name = newWalletName?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            guard !name.isEmpty, name.count <= 30, !wallets.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame || $0.id == walletID }) else {
+                throw PickBankStoreError.validationError("请输入不重复的账户名称，最多 30 个字符。")
+            }
+            wallets.append(WalletAccount(id: walletID, name: name, icon: "creditcard.fill", sortOrder: wallets.count))
+        }
+        guard let target = wallets.firstIndex(where: { $0.id == walletID }) else { throw PickBankStoreError.notFound("该账户已不存在。") }
+        if let designID, designID.isEmpty || designID.count > 200 { throw PickBankStoreError.validationError("卡面标识无效。") }
+        try Self.withTransaction(db: db) {
+            if let designID {
+                for i in wallets.indices where i != target && wallets[i].cardDesignId == designID {
+                    wallets[i].cardDesignId = nil
+                    try Self.upsertWalletRow(db: db, wallet: wallets[i])
+                }
+            }
+            wallets[target].cardDesignId = designID
+            try Self.upsertWalletRow(db: db, wallet: wallets[target])
+            try markDirty()
+        }
+        return wallets
     }
 
     public func loadBackupSchedule() throws -> BackupScheduleConfig {
         let db = try requireDB()
-        if let json = try Self.getBlob(db: db, key: "backup_schedule"),
-           let data = json.data(using: .utf8),
-           let parsed = try? decoder.decode(BackupScheduleConfig.self, from: data) {
-            return parsed
-        }
-        return BackupScheduleConfig()
+        guard let json = try Self.getBlob(db: db, key: "backup_schedule") else { return BackupScheduleConfig() }
+        return try decoder.decode(BackupScheduleConfig.self, from: Data(json.utf8))
     }
 
     public func saveBackupSchedule(_ config: BackupScheduleConfig) throws {
@@ -663,7 +704,7 @@ public actor PickBankStore {
 
     public func markDirty(at ms: Int64 = PickBankClock.nowMs()) throws {
         var config = try loadBackupSchedule()
-        config.lastDirtyMutationAt = ms
+        config.lastDirtyMutationAt = max(ms, (config.lastBackupAt ?? 0) + 1)
         try saveBackupSchedule(config)
     }
 
@@ -975,6 +1016,16 @@ public actor PickBankStore {
         }
     }
 
+    private static func tableColumns(db: OpaquePointer, table: String) throws -> Set<String> {
+        try withPrepared(db: db, sql: "PRAGMA table_info(\(table))") { stmt in
+            var columns = Set<String>()
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let name = colText(stmt, 1) { columns.insert(name) }
+            }
+            return columns
+        }
+    }
+
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     private static func bindText(_ stmt: OpaquePointer, index: Int32, value: String?) {
@@ -1006,8 +1057,12 @@ public actor PickBankStore {
 
     private static func upsertCategoryRow(db: OpaquePointer, category c: CategoryRecord) throws {
         let sql = """
-        INSERT OR REPLACE INTO categories (id, name, icon, type, sort_order, is_default, is_archived, color_hex, created_at, updated_at)
+        INSERT INTO categories (id, name, icon, type, sort_order, is_default, is_archived, color_hex, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name=excluded.name, icon=excluded.icon, type=excluded.type, sort_order=excluded.sort_order,
+          is_default=excluded.is_default, is_archived=excluded.is_archived, color_hex=excluded.color_hex,
+          created_at=excluded.created_at, updated_at=excluded.updated_at
         """
         try withPrepared(db: db, sql: sql) { stmt in
             bindText(stmt, index: 1, value: c.id)
@@ -1026,8 +1081,8 @@ public actor PickBankStore {
 
     private static func upsertWalletRow(db: OpaquePointer, wallet w: WalletAccount) throws {
         let sql = """
-        INSERT OR REPLACE INTO wallets (id, name, icon, initial_balance_cents, is_default, sort_order)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO wallets (id, name, icon, initial_balance_cents, is_default, sort_order, card_design_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """
         try withPrepared(db: db, sql: sql) { stmt in
             bindText(stmt, index: 1, value: w.id)
@@ -1036,6 +1091,7 @@ public actor PickBankStore {
             sqlite3_bind_int64(stmt, 4, w.initialBalanceCents)
             sqlite3_bind_int(stmt, 5, w.isDefault ? 1 : 0)
             sqlite3_bind_int(stmt, 6, Int32(w.sortOrder))
+            bindText(stmt, index: 7, value: w.cardDesignId)
             try stepDone(stmt, db: db)
         }
     }
@@ -1150,7 +1206,7 @@ public actor PickBankStore {
     }
 
     private func fetchAllWallets(db: OpaquePointer) throws -> [WalletAccount] {
-        try Self.withPrepared(db: db, sql: "SELECT id, name, icon, initial_balance_cents, is_default, sort_order FROM wallets ORDER BY sort_order ASC") { stmt in
+        try Self.withPrepared(db: db, sql: "SELECT id, name, icon, initial_balance_cents, is_default, sort_order, card_design_id FROM wallets ORDER BY sort_order ASC") { stmt in
             var rows: [WalletAccount] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
                 rows.append(WalletAccount(
@@ -1159,7 +1215,8 @@ public actor PickBankStore {
                     icon: Self.colText(stmt, 2) ?? "wallet.bifold.fill",
                     initialBalanceCents: sqlite3_column_int64(stmt, 3),
                     isDefault: sqlite3_column_int(stmt, 4) != 0,
-                    sortOrder: Int(sqlite3_column_int(stmt, 5))
+                    sortOrder: Int(sqlite3_column_int(stmt, 5)),
+                    cardDesignId: Self.colText(stmt, 6)
                 ))
             }
             return rows

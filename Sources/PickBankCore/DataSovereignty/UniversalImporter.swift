@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public enum UniversalImportError: LocalizedError, Sendable {
     case unrecognizedFormat
@@ -57,15 +58,14 @@ public enum UniversalImporter {
                     )
                 }
             }
-            if let android = tryParseAndroidMigration(data: data) {
-                return buildPreview(
-                    sourceName: fileName,
-                    format: .androidMigrationJson,
-                    checksumValid: true,
-                    snapshot: android,
-                    existing: existingSnapshot
-                )
+            guard let android = tryParseAndroidMigration(data: data), !android.transactions.isEmpty else {
+                throw UniversalImportError.emptyRecords
             }
+            try android.validateForStorage()
+            return buildPreview(
+                sourceName: fileName, format: .androidMigrationJson, checksumValid: true,
+                snapshot: android, existing: existingSnapshot
+            )
         }
 
         // 3. CSV / Tabular text (PickBank CSV, WeChat Pay CSV, Alipay CSV, Generic CSV)
@@ -82,120 +82,10 @@ public enum UniversalImporter {
         store: PickBankStore,
         backupScheduler: AutoBackupScheduler? = nil
     ) async throws -> ImportExecutionResult {
-        var safetyMeta: BackupSnapshotMetadata?
-        if let scheduler = backupScheduler {
-            safetyMeta = try? await scheduler.createSnapshot(trigger: .preImport, password: nil)
-        }
-
-        let current = try await store.loadSnapshot()
-
-        switch mode {
-        case .cleanReplace:
-            var categories = report.incomingCategories
-            if categories.isEmpty {
-                categories = current.categories
-            }
-            var catByName = Dictionary(categories.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
-            var preparedTxs: [TransactionRecord] = []
-            for var tx in report.incomingTransactions {
-                if tx.categoryId == nil || !categories.contains(where: { $0.id == tx.categoryId }) {
-                    if let matched = catByName[tx.categoryNameSnapshot] {
-                        tx.categoryId = matched.id
-                    } else if !tx.categoryNameSnapshot.isEmpty, tx.categoryNameSnapshot != "未分类" {
-                        let newCat = CategoryRecord(
-                            name: tx.categoryNameSnapshot,
-                            icon: "bookmark.fill",
-                            type: tx.type == .income ? .income : .expense,
-                            sortOrder: categories.count
-                        )
-                        categories.append(newCat)
-                        catByName[newCat.name] = newCat
-                        tx.categoryId = newCat.id
-                    }
-                }
-                preparedTxs.append(tx)
-            }
-            let replaced = PickBankLedgerSnapshot(
-                categories: categories,
-                wallets: report.incomingWallets.isEmpty ? current.wallets : report.incomingWallets,
-                tags: report.incomingTags,
-                transactions: preparedTxs,
-                budgets: report.incomingBudgets,
-                categoryLimits: report.incomingCategoryLimits,
-                recurringRules: report.incomingRecurringRules,
-                petState: report.incomingPetState ?? current.petState,
-                preferences: report.incomingPreferences ?? current.preferences
-            )
-            try await store.replaceAll(with: replaced)
-            return ImportExecutionResult(
-                importedTransactions: preparedTxs.count,
-                skippedDuplicates: 0,
-                importedCategories: categories.count,
-                restoredPetModule: report.incomingPetState != nil,
-                safetySnapshotMetadata: safetyMeta
-            )
-
-        case .smartMerge:
-            let existingById = Set(current.transactions.map(\.id))
-            let existingFingerprints = Set(current.transactions.map { fingerprint(for: $0) })
-
-            var existingCatsByName = Dictionary(
-                current.categories.map { ("\($0.type.rawValue):\($0.name)", $0) },
-                uniquingKeysWith: { a, _ in a }
-            )
-            var addedCatCount = 0
-            for cat in report.incomingCategories {
-                let key = "\(cat.type.rawValue):\(cat.name)"
-                if existingCatsByName[key] == nil {
-                    let saved = try await store.addCategory(name: cat.name, icon: cat.icon, type: cat.type, colorHex: cat.colorHex)
-                    existingCatsByName[key] = saved
-                    addedCatCount += 1
-                }
-            }
-
-            let incomingCatById = Dictionary(uniqueKeysWithValues: report.incomingCategories.map { ($0.id, $0) })
-            var toInsert: [TransactionRecord] = []
-            var skipped = 0
-
-            for var tx in report.incomingTransactions {
-                if existingById.contains(tx.id) || existingFingerprints.contains(fingerprint(for: tx)) {
-                    skipped += 1
-                    continue
-                }
-                let kindRaw = (tx.type == .income ? CategoryKind.income : CategoryKind.expense).rawValue
-                let targetName = tx.categoryId.flatMap { incomingCatById[$0]?.name } ?? tx.categoryNameSnapshot
-                let resolvedName = targetName.isEmpty ? "其他" : targetName
-                if let matchedCat = existingCatsByName["\(kindRaw):\(resolvedName)"] {
-                    tx.categoryId = matchedCat.id
-                    tx.categoryNameSnapshot = matchedCat.name
-                } else {
-                    let created = try await store.addCategory(
-                        name: resolvedName,
-                        icon: "bookmark.fill",
-                        type: tx.type == .income ? .income : .expense
-                    )
-                    existingCatsByName["\(kindRaw):\(resolvedName)"] = created
-                    tx.categoryId = created.id
-                    tx.categoryNameSnapshot = created.name
-                    addedCatCount += 1
-                }
-                toInsert.append(tx)
-            }
-
-            if !toInsert.isEmpty {
-                _ = try await store.insertTransactions(toInsert)
-            }
-            for rule in report.incomingRecurringRules where !current.recurringRules.contains(where: { $0.id == rule.id }) {
-                try await store.upsertRecurringRule(rule)
-            }
-            return ImportExecutionResult(
-                importedTransactions: toInsert.count,
-                skippedDuplicates: skipped,
-                importedCategories: addedCatCount,
-                restoredPetModule: false,
-                safetySnapshotMetadata: safetyMeta
-            )
-        }
+        if report.isNativeArchive && !report.checksumVerified { throw ArchiveCodecError.checksumMismatch }
+        if !report.isNativeArchive && report.incomingTransactions.isEmpty { throw UniversalImportError.emptyRecords }
+        let safety = try await backupScheduler?.createSnapshot(trigger: .preImport, pin: true)
+        return try await store.commitImport(report, mode: mode, safety: safety)
     }
 
     // MARK: - Helpers
@@ -204,7 +94,7 @@ public enum UniversalImporter {
         // Group timestamps to minute resolution so CSV / XLSX round-trips match cleanly
         let minuteBucket = tx.createdAt / 60_000
         let cleanNote = (tx.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(tx.type.rawValue)|\(tx.amountCents)|\(minuteBucket)|\(tx.categoryNameSnapshot)|\(cleanNote)"
+        return "\(tx.type.rawValue)|\(tx.amountCents)|\(minuteBucket)|\(tx.categoryNameSnapshot)|\(tx.walletId ?? "")|\(cleanNote)"
     }
 
     private static func buildPreview(
@@ -214,22 +104,12 @@ public enum UniversalImporter {
         snapshot: PickBankLedgerSnapshot,
         existing: PickBankLedgerSnapshot
     ) -> ImportPreviewReport {
-        let existingIds = Set(existing.transactions.map(\.id))
-        let existingFingerprints = Set(existing.transactions.map { fingerprint(for: $0) })
-        var dupCount = 0
-        for tx in snapshot.transactions {
-            if existingIds.contains(tx.id) || existingFingerprints.contains(fingerprint(for: tx)) {
-                dupCount += 1
-            }
-        }
-        var warnings: [String] = []
-        if !checksumValid {
-            warnings.append("文件 SHA-256 校验与载荷不一致（可能经过手动编辑），请仔细核对预览数量后再导入。")
-        }
-        return ImportPreviewReport(
+        let native = format == .pickbankArchiveV2 || format == .pickbankEncrypted
+        let warnings = native && !checksumValid ? ["文件校验失败，请选择未修改的完整备份。"] : []
+        var report = ImportPreviewReport(
             sourceName: sourceName,
             detectedFormat: format,
-            checksumVerified: checksumValid,
+            checksumVerified: native && checksumValid,
             incomingTransactions: snapshot.transactions,
             incomingCategories: snapshot.categories,
             incomingBudgets: snapshot.budgets,
@@ -237,12 +117,16 @@ public enum UniversalImporter {
             incomingRecurringRules: snapshot.recurringRules,
             incomingWallets: snapshot.wallets,
             incomingTags: snapshot.tags,
-            incomingPetState: snapshot.petState.profiles.isEmpty && !snapshot.petState.settings.isEnabled ? nil : snapshot.petState,
-            incomingPreferences: snapshot.preferences,
-            duplicateCount: dupCount,
-            netNewCount: max(0, snapshot.transactions.count - dupCount),
+            incomingPetState: native ? snapshot.petState : nil,
+            incomingPreferences: native ? snapshot.preferences : nil,
+            duplicateCount: 0,
+            netNewCount: 0,
             warnings: warnings
         )
+        let plan = LedgerImportPlan(report, current: existing, mode: .smartMerge)
+        report.duplicateCount = plan.skipped
+        report.netNewCount = plan.inserted
+        return report
     }
 
     private static func tryParseAndroidMigration(data: Data) -> PickBankLedgerSnapshot? {
@@ -275,16 +159,16 @@ public enum UniversalImporter {
         var txs: [TransactionRecord] = []
         for (idx, t) in rawTxs.enumerated() {
             let srcId = String(describing: t["id"] ?? idx)
-            let cents: Int64
-            if let v = t["amountCents"] as? Int64 {
-                cents = abs(v)
+            let amount: Int64?
+            if t["amountCents"] != nil {
+                amount = t["amountCents"] as? Int64
             } else if let v = t["amount"] as? Int64 {
-                cents = abs(v)
+                amount = v
             } else if let v = t["amount"] as? Double {
-                cents = abs(Int64((v * 100.0).rounded()))
-            } else {
-                continue
-            }
+                amount = Int64(exactly: (v * 100.0).rounded())
+            } else { return nil }
+            guard let amount, amount != .min else { return nil }
+            let cents = abs(amount)
             let typeInt = (t["type"] as? Int) ?? 0
             let txType = TransactionType(rawValue: typeInt) ?? .expense
             let catSrcId = t["categoryId"].map { String(describing: $0) }
@@ -322,13 +206,13 @@ public enum UniversalImporter {
             throw UniversalImportError.emptyRecords
         }
         let headers = rows[headerIdx]
-        let txs = mapTabularRows(headers: headers, dataRows: Array(rows.dropFirst(headerIdx + 1)))
-        guard !txs.isEmpty else { throw UniversalImportError.emptyRecords }
+        let parsed = mapTabularRows(headers: headers, dataRows: Array(rows.dropFirst(headerIdx + 1)))
+        guard !parsed.transactions.isEmpty else { throw UniversalImportError.emptyRecords }
         return buildPreview(
             sourceName: fileName,
             format: .pickbankXlsx,
             checksumValid: true,
-            snapshot: PickBankLedgerSnapshot(transactions: txs),
+            snapshot: PickBankLedgerSnapshot(wallets: parsed.wallets, transactions: parsed.transactions),
             existing: existing
         )
     }
@@ -351,18 +235,18 @@ public enum UniversalImporter {
             format = .genericCsv
         }
         let headers = lines[headerIdx].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let txs = mapTabularRows(headers: headers, dataRows: Array(lines.dropFirst(headerIdx + 1)))
-        guard !txs.isEmpty else { throw UniversalImportError.emptyRecords }
+        let parsed = mapTabularRows(headers: headers, dataRows: Array(lines.dropFirst(headerIdx + 1)))
+        guard !parsed.transactions.isEmpty else { throw UniversalImportError.emptyRecords }
         return buildPreview(
             sourceName: fileName,
             format: format,
             checksumValid: true,
-            snapshot: PickBankLedgerSnapshot(transactions: txs),
+            snapshot: PickBankLedgerSnapshot(wallets: parsed.wallets, transactions: parsed.transactions),
             existing: existing
         )
     }
 
-    private static func mapTabularRows(headers: [String], dataRows: [[String]]) -> [TransactionRecord] {
+    private static func mapTabularRows(headers: [String], dataRows: [[String]]) -> (transactions: [TransactionRecord], wallets: [WalletAccount]) {
         func col(_ candidates: [String]) -> Int? {
             // Exact match first, then substring match, so "收/支" or "类型" beats "交易类型"
             for c in candidates {
@@ -384,10 +268,12 @@ public enum UniversalImporter {
         let amtCol = col(["金额(元)", "金额", "Amount(Yuan)", "Amount"])
         let noteCol = col(["备注", "交易对方", "Note", "Memo"])
         let rawCol = col(["原始输入", "RawInput", "Raw Input", "Raw"])
+        let walletCol = headers.firstIndex { ["账户", "钱包", "wallet", "支付方式"].contains($0.lowercased()) }
 
-        guard let amtCol else { return [] }
+        guard let amtCol else { return ([], []) }
         let nlp = NlpParseEngine()
         var out: [TransactionRecord] = []
+        var walletNames: [String: String] = [:]
 
         for row in dataRows {
             guard amtCol < row.count else { continue }
@@ -410,6 +296,14 @@ public enum UniversalImporter {
             let noteRaw = noteCol.flatMap { $0 < row.count ? row[$0] : nil }?.trimmingCharacters(in: .whitespacesAndNewlines)
             let catRaw = catCol.flatMap { $0 < row.count ? row[$0] : nil }?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawInput = rawCol.flatMap { $0 < row.count ? row[$0] : nil }?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let walletName = walletCol.flatMap { $0 < row.count ? row[$0] : nil }?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let walletId: String? = {
+                guard let walletName, !walletName.isEmpty else { return nil }
+                let key = SHA256.hash(data: Data(walletName.lowercased().utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+                let id = "import-wallet-\(key)"
+                walletNames[id] = walletName
+                return id
+            }()
 
             var categoryName = (catRaw?.isEmpty == false) ? catRaw! : "其他"
             if (catRaw == nil || catRaw == "/" || catRaw == "商户消费") && noteRaw != nil {
@@ -419,7 +313,7 @@ public enum UniversalImporter {
             }
 
             let txId = idCol.flatMap { $0 < row.count ? row[$0].trimmingCharacters(in: .whitespacesAndNewlines) : nil }
-            let resolvedId = (txId?.isEmpty == false && txId!.count >= 6) ? txId! : UUID().uuidString
+            let resolvedId = txId.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
 
             out.append(TransactionRecord(
                 id: resolvedId,
@@ -427,13 +321,17 @@ public enum UniversalImporter {
                 type: txType,
                 categoryId: nil,
                 categoryNameSnapshot: categoryName,
+                walletId: walletId,
                 note: noteRaw?.isEmpty == false ? noteRaw : nil,
                 rawInput: rawInput?.isEmpty == false ? rawInput : nil,
                 createdAt: timestamp,
                 updatedAt: timestamp
             ))
         }
-        return out
+        let wallets = walletNames.sorted { $0.key < $1.key }.enumerated().map { index, item in
+            WalletAccount(id: item.key, name: item.value, icon: "wallet.bifold.fill", sortOrder: index)
+        }
+        return (out, wallets)
     }
 
     private static func parseFlexibleTimestamp(_ raw: String) -> Int64? {

@@ -337,10 +337,7 @@ public struct DataSovereigntyCenterView: View {
 
                                 Button("恢复到此快照") {
                                     Task {
-                                        _ = try? await viewModel.scheduler.restoreSnapshot(id: meta.id, password: viewModel.backupPasswordDraft)
-                                        Haptics.success()
-                                        await viewModel.reloadAll()
-                                        viewModel.showToast(message: "已从快照恢复（恢复前状态已保留安全快照）")
+                                        await viewModel.restoreSnapshot(id: meta.id)
                                     }
                                 }
                                 .font(.caption.bold())

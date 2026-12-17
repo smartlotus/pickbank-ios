@@ -10,6 +10,7 @@ public enum MotionTokens {
     public static let springBouncy = Animation.spring(response: 0.42, dampingFraction: 0.68)
 }
 
+@MainActor
 public enum Haptics {
     public static func light() {
         #if canImport(UIKit)

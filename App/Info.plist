@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>zh-Hans</string>
     <key>CFBundleDisplayName</key>
-    <string>PickBank 拾念记账</string>
+    <string>拾念 · PickBank</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
@@ -28,6 +28,8 @@
     <true/>
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
+    <key>NSMotionUsageDescription</key>
+    <string>开启卡藏重力感应时，根据设备倾斜角度展示卡面光泽。</string>
     <key>UILaunchScreen</key>
     <dict>
         <key>UIColorName</key>

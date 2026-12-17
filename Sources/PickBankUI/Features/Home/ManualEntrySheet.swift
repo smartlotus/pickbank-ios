@@ -41,6 +41,7 @@ public struct ManualEntrySheet: View {
                     SumCard(highlightAccent: true) {
                         VStack(alignment: .trailing, spacing: 4) {
                             TextField("0.00 (支持如 35+12.5*2)", text: $amountExpr)
+                                .accessibilityIdentifier("record.amount")
                                 .font(SumFont.display(30, hermes: palette.isHermes))
                                 .foregroundStyle(palette.textPrimary)
                                 .multilineTextAlignment(.trailing)
@@ -213,9 +214,9 @@ public struct ManualEntrySheet: View {
                                 tagIds: Array(selectedTagIds),
                                 date: entryDate
                             )
-                            dismiss()
                         }
                     }
+                    .accessibilityIdentifier("record.save")
                     .disabled((evaluatedCents ?? 0) <= 0)
                     .fontWeight(.bold)
                 }

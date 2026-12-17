@@ -5,7 +5,7 @@ public struct AdaptiveRootShell: View {
     @ObservedObject var viewModel: AppViewModel
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Namespace private var glassNavNamespace
-    @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var rippleRadiusScale: CGFloat = 0
     @State private var showThemeRipple = false
 
@@ -184,6 +184,7 @@ public struct AdaptiveRootShell: View {
                                     }
                                 }
                                 .buttonStyle(SpringPressStyle())
+                                .accessibilityIdentifier("tab." + tab.rawValue)
                             }
                         }
                         .padding(.horizontal, 8)
@@ -231,6 +232,7 @@ public struct AdaptiveRootShell: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("tab." + tab.rawValue)
                         .listRowBackground(Color.clear)
                         .pickbankHoverLift()
                     }
@@ -278,6 +280,7 @@ public struct AdaptiveRootShell: View {
             destinationView(viewModel.selectedTab)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .navigationSplitViewStyle(.balanced)
     }
 
     @ViewBuilder
@@ -291,6 +294,8 @@ public struct AdaptiveRootShell: View {
             DetailsStreamView(viewModel: viewModel)
         case .ai:
             AiAdvisorView(viewModel: viewModel)
+        case .cardex:
+            CardexStudioView(viewModel: viewModel)
         case .categories:
             CategoryManagerView(viewModel: viewModel)
         case .pet:

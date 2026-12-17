@@ -7,7 +7,17 @@ import BackgroundTasks
 
 @main
 struct PickBankApp: App {
-    @StateObject private var viewModel = AppViewModel()
+    @StateObject private var viewModel = makeModel()
+
+    @MainActor private static func makeModel() -> AppViewModel {
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-isolatedUITest") {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            return AppViewModel(directory: directory, secrets: InMemorySecretStore())
+        }
+        #endif
+        return AppViewModel()
+    }
     @Environment(\.scenePhase) private var scenePhase
 
     private let backupTaskId = "com.smartlotus.pickbank.autobackup"

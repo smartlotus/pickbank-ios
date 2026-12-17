@@ -18,3 +18,8 @@ DerivedData/
 *.pem
 *.key
 __pycache__/
+
+# Generated from a private Cardex workspace. Public builds use the bundled sample.
+/Sources/PickBankUI/Resources/Cardex/Art/
+/Sources/PickBankUI/Resources/Cardex/Textures/
+/Sources/PickBankUI/Resources/Cardex/catalog.json

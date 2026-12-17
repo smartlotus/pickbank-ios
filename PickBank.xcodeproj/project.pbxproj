@@ -11,6 +11,7 @@
 		A10000020000000000000002 /* PickBankUI in Frameworks */ = {isa = PBXBuildFile; productRef = B10000020000000000000002 /* PickBankUI */; };
 		A10000030000000000000003 /* PickBankAppEntry.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000010000000000000001 /* PickBankAppEntry.swift */; };
 		A10000040000000000000004 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F10000020000000000000002 /* Assets.xcassets */; };
+		A20000010000000000000001 = {isa = PBXBuildFile; fileRef = F20000010000000000000001; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -19,6 +20,8 @@
 		F10000030000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		F10000050000000000000005 /* PickBank.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PickBank.entitlements; sourceTree = "<group>"; };
 		F10000040000000000000004 /* PickBank.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PickBank.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F20000010000000000000001 /* WalletFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/PickBankUITests/WalletFlowTests.swift; sourceTree = SOURCE_ROOT; };
+		F20000020000000000000002 /* PickBankUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PickBankUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -38,6 +41,7 @@
 			isa = PBXGroup;
 			children = (
 				G10000020000000000000002 /* App */,
+				F20000010000000000000001 /* WalletFlowTests.swift */,
 				G10000030000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -57,6 +61,7 @@
 			isa = PBXGroup;
 			children = (
 				F10000040000000000000004 /* PickBank.app */,
+				F20000020000000000000002 /* PickBankUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -85,6 +90,18 @@
 			productReference = F10000040000000000000004 /* PickBank.app */;
 			productType = "com.apple.product-type.application";
 		};
+		T20000010000000000000001 /* PickBankUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = L20000010000000000000001;
+			buildPhases = (S20000010000000000000001,);
+			buildRules = ();
+			dependencies = (D20000010000000000000001,);
+			name = PickBankUITests;
+			productName = PickBankUITests;
+			productReference = F20000020000000000000002;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		D20000010000000000000001 = {isa = PBXTargetDependency; target = T10000010000000000000001; };
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -118,6 +135,7 @@
 			projectRoot = "";
 			targets = (
 				T10000010000000000000001 /* PickBank */,
+				T20000010000000000000001 /* PickBankUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -142,6 +160,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		S20000010000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A20000010000000000000001,); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
@@ -224,6 +243,30 @@
 			};
 			name = Release;
 		};
+		K20000010000000000000001 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.smartlotus.pickbank.ios.UITests;
+				PRODUCT_NAME = PickBankUITests;
+				SUPPORTED_PLATFORMS = iphonesimulator;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = PickBank;
+			};
+			name = Debug;
+		};
+		K20000020000000000000002 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.smartlotus.pickbank.ios.UITests;
+				PRODUCT_NAME = PickBankUITests;
+				SUPPORTED_PLATFORMS = iphonesimulator;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = PickBank;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -245,6 +288,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		L20000010000000000000001 = {isa = XCConfigurationList; buildConfigurations = (K20000010000000000000001,K20000020000000000000002,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */

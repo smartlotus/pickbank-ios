@@ -29,11 +29,13 @@
     "保留离线账本及旧备份，免费路由与数据范围可测，卡藏和钱包记账联动，iPhone/iPad 原生编译和测试通过"
   ],
   "branch": "ops/cardex-openrouter",
-  "state": "planned",
-  "claimed": false,
-  "agent": null,
-  "session": null,
-  "revision": 1,
-  "handoff": null,
-  "updated_at": "2026-12-14T15:13:26+00:00"
+  "state": "ready",
+  "claimed": true,
+  "agent": "codex",
+  "session": "resume-native-1216",
+  "revision": 5,
+  "handoff": ".ops/handoffs/cardex-openrouter/20261217T080911-028ed73b.json",
+  "updated_at": "2026-12-17T08:09:12+00:00",
+  "reconcile_required": null,
+  "recovery": ".ops/handoffs/cardex-openrouter/recovery-3802da0672af4401bdce522525fde00a.json"
 }

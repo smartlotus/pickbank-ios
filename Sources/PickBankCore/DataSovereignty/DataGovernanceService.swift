@@ -79,7 +79,7 @@ public enum DataGovernanceService {
             for j in (i + 1)..<txs.count {
                 let candidate = txs[j]
                 if candidate.createdAt - base.createdAt > windowMs { break }
-                if candidate.type == base.type &&
+                if candidate.walletId == base.walletId && candidate.type == base.type &&
                    candidate.amountCents == base.amountCents &&
                    candidate.categoryNameSnapshot == base.categoryNameSnapshot &&
                    (candidate.note ?? "") == (base.note ?? "") {
@@ -103,7 +103,7 @@ public enum DataGovernanceService {
     ) async throws -> Int {
         let idsToDelete = groups.flatMap { $0.duplicates.map(\.id) }
         guard !idsToDelete.isEmpty else { return 0 }
-        _ = try? await scheduler.createSnapshot(trigger: .preDestructive, password: nil, pin: true)
+        _ = try await scheduler.createSnapshot(trigger: .preDestructive, password: nil, pin: true)
         try await store.deleteTransactions(ids: idsToDelete)
         return idsToDelete.count
     }
@@ -182,7 +182,7 @@ public enum DataGovernanceService {
         snapshot.transactions.filter { tx in
             if criteria.onlyDemo && !tx.isDemo { return false }
             if let start = criteria.startMs, tx.createdAt < start { return false }
-            if let end = criteria.endMs, tx.createdAt > end { return false }
+            if let end = criteria.endMs, tx.createdAt >= end { return false }
             if let type = criteria.type, tx.type != type { return false }
             if let cid = criteria.categoryId, tx.categoryId != cid { return false }
             return true
@@ -198,7 +198,7 @@ public enum DataGovernanceService {
         let snapshot = try await store.loadSnapshot()
         let victims = matchingTransactions(in: snapshot, criteria: criteria)
         guard !victims.isEmpty else { return 0 }
-        _ = try? await scheduler.createSnapshot(trigger: .preDestructive, password: nil, pin: true)
+        _ = try await scheduler.createSnapshot(trigger: .preDestructive, password: nil, pin: true)
         try await store.deleteTransactions(ids: victims.map(\.id))
         return victims.count
     }
@@ -287,11 +287,20 @@ public enum DataGovernanceService {
     ) async throws -> BackupSnapshotMetadata? {
         var safety: BackupSnapshotMetadata?
         if createFinalBackup {
-            safety = try? await scheduler.createSnapshot(trigger: .preDestructive, password: nil, pin: true)
+            safety = try await scheduler.createSnapshot(trigger: .preDestructive, password: nil, pin: true)
         }
         let current = try await store.loadSnapshot()
         let defaultCats = current.categories.filter(\.isDefault)
-        let defaultWallets = current.wallets
+        let defaultWallets = current.wallets.compactMap { wallet -> WalletAccount? in
+            guard ["wallet-default", "wallet-wechat", "wallet-alipay", "wallet-bank", "wallet-cash"].contains(wallet.id) else { return nil }
+            var clean = wallet
+            clean.cardDesignId = nil
+            clean.initialBalanceCents = 0
+            return clean
+        }
+        var preferences = current.preferences
+        preferences.cardexFavoriteIds = []
+        preferences.cardexSelectedId = nil
         let fresh = PickBankLedgerSnapshot(
             categories: defaultCats,
             wallets: defaultWallets,
@@ -301,7 +310,7 @@ public enum DataGovernanceService {
             categoryLimits: [],
             recurringRules: [],
             petState: PetStateBundle(),
-            preferences: current.preferences
+            preferences: preferences
         )
         try await store.replaceAll(with: fresh)
         return safety

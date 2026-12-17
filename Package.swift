@@ -36,6 +36,7 @@ let package = Package(
             path: "Sources/PickBankUI",
             resources: [
                 .copy("Resources/PetAssets"),
+                .copy("Resources/Cardex"),
             ]
         ),
         .executableTarget(
@@ -46,7 +47,8 @@ let package = Package(
         .testTarget(
             name: "PickBankCoreTests",
             dependencies: ["PickBankCore", "PickBankUI"],
-            path: "Tests/PickBankCoreTests"
+            path: "Tests/PickBankCoreTests",
+            resources: [.copy("Fixtures")]
         ),
     ]
 )

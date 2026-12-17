@@ -561,4 +561,35 @@ struct PickBankCoreTests {
             try await store.deleteCustomPetDefinition(id: "c-fox")
         }
     }
+
+    @Test("Cardex wallet visual binding survives SQLite and archive round-trip")
+    func cardexWalletBindingRoundTrip() async throws {
+        let (store, dir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var snapshot = try await store.loadSnapshot()
+        var wallet = try #require(snapshot.wallets.first)
+        wallet.cardDesignId = "amex-au.platinum.std"
+        try await store.upsertWallet(wallet)
+        snapshot = try await store.loadSnapshot()
+        #expect(snapshot.wallets.first(where: { $0.id == wallet.id })?.cardDesignId == wallet.cardDesignId)
+
+        let data = try ArchiveCodec.encodeLosslessJSON(snapshot: snapshot)
+        let decoded = try ArchiveCodec.decodeLosslessJSON(data)
+        #expect(decoded.checksumValid)
+        #expect(decoded.archive.payload.wallets.first(where: { $0.id == wallet.id })?.cardDesignId == wallet.cardDesignId)
+        #expect(AppPreferences().selectedAiProviderName == "OpenRouter")
+        #expect(AppPreferences().aiModelId == "openrouter/free")
+    }
+
+    @Test("OpenRouter free route rejects paid model IDs before network access")
+    func openRouterFreeRouteGuard() async throws {
+        let client = OpenAICompatibleClient()
+        do {
+            _ = try await client.chat(baseUrl: "https://openrouter.ai/api/v1", modelId: "openai/gpt-4o", apiKey: "test-key", systemPrompt: "", userPrompt: "")
+            #expect(Bool(false), "paid model must be rejected")
+        } catch let error as AiClientError {
+            if case .invalidModel = error { #expect(Bool(true)) }
+            else { #expect(Bool(false), "unexpected error \(error)") }
+        }
+    }
 }

@@ -5,191 +5,122 @@ public struct AiAdvisorView: View {
     @ObservedObject var viewModel: AppViewModel
     @Environment(\.sumPalette) private var palette
     @State private var showConfigSheet = false
+    @FocusState private var editing: Bool
+    private var zh: Bool { viewModel.language == .zhHans }
 
     public init(viewModel: AppViewModel) { self.viewModel = viewModel }
 
     public var body: some View {
-        let zh = (viewModel.language == .zhHans)
-        let hasKey = !viewModel.aiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 20) {
                 HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("BYOK · KEYCHAIN")
-                            .font(SumFont.mono(11, weight: .semibold))
-                            .foregroundStyle(palette.accent)
-                        Text(zh ? "AI 问账" : "AI Financial Advisor")
-                            .font(SumFont.heading(24, hermes: palette.isHermes))
-                            .foregroundStyle(palette.textPrimary)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(viewModel.onlineEnabled ? viewModel.snapshot.preferences.aiModelId : (zh ? "仅在本机处理" : "ON DEVICE"))
+                            .font(SumFont.mono(12)).foregroundStyle(palette.accent).lineLimit(2)
+                        Text(zh ? "问账" : "Ask your ledger").font(SumFont.heading(30, hermes: palette.isHermes))
                     }
                     Spacer()
-                    Button {
-                        showConfigSheet = true
-                    } label: {
-                        Label(hasKey ? viewModel.snapshot.preferences.selectedAiProviderName : "配置 Key", systemImage: "key.fill")
-                    }
-                    .pickbankGlassButton(prominent: !hasKey, tint: palette.accent)
+                    Button { showConfigSheet = true } label: {
+                        Label(zh ? "AI 设置" : "Settings", systemImage: "slider.horizontal.3")
+                    }.pickbankGlassButton().accessibilityIdentifier("ai.settings")
                 }
-
-                // Question Input & Local-Search Actions (Android AiAssistantScreen)
+                Menu {
+                    Button(zh ? "全部账户" : "All wallets") { viewModel.selectedWalletFilterId = nil }
+                    ForEach(viewModel.snapshot.wallets) { wallet in
+                        Button(wallet.name) { viewModel.selectedWalletFilterId = wallet.id }
+                    }
+                } label: {
+                    let wallet = viewModel.snapshot.wallets.first { $0.id == viewModel.selectedWalletFilterId }
+                    HStack {
+                        if let card = viewModel.catalog?.card(wallet?.cardDesignId) {
+                            CardexArtworkView(card: card, cornerRadius: 5).frame(width: 38, height: 24)
+                        } else { Image(systemName: "wallet.bifold") }
+                        Text(wallet?.name ?? (zh ? "全部账户" : "All wallets"))
+                        Image(systemName: "chevron.down").font(.caption)
+                        Spacer()
+                        Text(zh ? "\(viewModel.filteredTransactions.count) 笔" : "\(viewModel.filteredTransactions.count) records")
+                            .font(SumFont.mono(12)).foregroundStyle(palette.textSecondary)
+                    }.contentShape(Rectangle())
+                }.accessibilityIdentifier("ai.wallet")
                 SumCard(highlightAccent: true) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(zh ? "自然语言账本检索与问答" : "Ask Your Ledger")
-                            .font(SumFont.body(15, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary)
-
-                        TextField("例如：上个月买咖啡一共花了多少钱", text: $viewModel.aiQuestion, axis: .vertical)
-                            .lineLimit(2...4)
-                            .padding(10)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(palette.backgroundElevated))
-                            .foregroundStyle(palette.textPrimary)
-
-                        // Prompt preset picker
+                    VStack(alignment: .leading, spacing: 14) {
+                        TextField(zh ? "上个月买咖啡花了多少？" : "How much did I spend on coffee last month?",
+                                  text: $viewModel.aiQuestion, axis: .vertical)
+                            .lineLimit(2...4).focused($editing)
+                            .font(.title3).accessibilityIdentifier("ai.question")
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(viewModel.snapshot.preferences.promptPresets) { preset in
-                                    let active = (preset.id == viewModel.snapshot.preferences.selectedPromptPresetId)
-                                    Button(preset.name) {
-                                        Task { await viewModel.selectPromptPreset(id: preset.id) }
-                                    }
-                                    .font(SumFont.body(11, weight: active ? .bold : .regular))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .foregroundStyle(active ? palette.ink : palette.textSecondary)
-                                    .background(Capsule().fill(active ? palette.accent : palette.backgroundElevated))
-                                }
-                            }
-                        }
-
-                        HStack(spacing: 10) {
-                            Button {
-                                Task { await viewModel.runAiPeriodAdvice() }
-                            } label: {
-                                Label(zh ? "生成本月 AI 洞察" : "Monthly Insight", systemImage: "sparkles")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .pickbankGlassButton()
-
-                            Button {
-                                Task { await viewModel.askAiQuestion() }
-                            } label: {
-                                if viewModel.isAiLoading {
-                                    ProgressView().tint(palette.ink).frame(maxWidth: .infinity)
-                                } else {
-                                    Label(zh ? "开始分析" : "Analyze", systemImage: "magnifyingglass")
-                                        .frame(maxWidth: .infinity)
-                                }
-                            }
-                            .pickbankGlassButton(prominent: true, tint: palette.accent)
-                        }
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(["今天餐饮花了多少？", "上个月买咖啡花了多少钱？", "今年工资收入累计"], id: \.self) { q in
-                                    Button(q) {
-                                        viewModel.aiQuestion = q
-                                        Task { await viewModel.askAiQuestion() }
-                                    }
-                                    .font(SumFont.body(11))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Capsule().fill(palette.backgroundElevated))
-                                    .foregroundStyle(palette.textSecondary)
-                                }
-                            }
-                        }
-                    }
-                    .padding(16)
-                }
-
-                // Period Advice Output
-                if !viewModel.aiAdvice.isEmpty {
-                    SumCard {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("周期洞察报告")
-                                .font(SumFont.mono(11, weight: .bold))
-                                .foregroundStyle(palette.accent)
-                            Text(viewModel.aiAdvice)
-                                .font(SumFont.body(14))
-                                .foregroundStyle(palette.textPrimary)
-                                .textSelection(.enabled)
-                        }
-                        .padding(16)
-                    }
-                }
-
-                // Local Query Hit Summary (matching Android "查询结果 · 命中 N 条")
-                if let res = viewModel.aiLocalQueryResult {
-                    SumCard {
-                        VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text("查询结果 · 命中 \(res.matchedTransactions.count) 条")
-                                    .font(SumFont.body(15, weight: .bold))
-                                    .foregroundStyle(palette.textPrimary)
-                                Spacer()
-                                Text(res.rangeLabel)
-                                    .font(SumFont.mono(11))
-                                    .foregroundStyle(palette.accent)
-                            }
-                            Text("支出 \(MoneyFormatter.formatYuan(cents: res.totalExpenseCents)) / 收入 \(MoneyFormatter.formatYuan(cents: res.totalIncomeCents))")
-                                .font(SumFont.mono(12))
-                                .foregroundStyle(palette.textSecondary)
-                            if !res.keywords.isEmpty {
-                                Text("解析关键词：\(res.keywords.joined(separator: "、"))")
-                                    .font(SumFont.body(11))
-                                    .foregroundStyle(palette.textTertiary)
-                            }
-                        }
-                        .padding(16)
-                    }
-                }
-
-                if !viewModel.aiQuestionAnswer.isEmpty {
-                    SumCard {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("AI 回答")
-                                .font(SumFont.mono(11, weight: .bold))
-                                .foregroundStyle(palette.income)
-                            Text(viewModel.aiQuestionAnswer)
-                                .font(SumFont.body(14))
-                                .foregroundStyle(palette.textPrimary)
-                                .textSelection(.enabled)
-                        }
-                        .padding(16)
-                    }
-                }
-
-                // Matched Ledger Entries List (matching Android "命中明细")
-                if let matched = viewModel.aiLocalQueryResult?.matchedTransactions, !matched.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("命中明细（最多显示 50 笔）")
-                            .font(SumFont.mono(11, weight: .semibold))
-                            .foregroundStyle(palette.textSecondary)
-                        SumCard {
-                            LazyVStack(spacing: 0) {
-                                ForEach(matched.prefix(50)) { tx in
-                                    TransactionRowView(
-                                        tx: tx,
-                                        categoriesById: viewModel.categoriesById,
-                                        walletsById: viewModel.walletsById,
-                                        tagsById: viewModel.tagsById
-                                    )
-                                    if tx.id != matched.prefix(50).last?.id {
-                                        Divider().overlay(palette.divider)
-                                    }
+                                ForEach(zh ? ["今天支出", "近七天餐饮", "上个月收入"] : ["Spent today", "Last 7 days", "Last month income"], id: \.self) { q in
+                                    Button(q) { viewModel.aiQuestion = q }
+                                        .font(.caption).padding(.horizontal, 10).padding(.vertical, 7)
+                                        .background(palette.backgroundElevated, in: Capsule())
                                 }
                             }
-                            .padding(.vertical, 4)
                         }
+                        Divider()
+                        HStack {
+                            Button(zh ? "本月洞察" : "Monthly") {
+                                editing = false
+                                viewModel.analyze(monthly: true)
+                            }.pickbankGlassButton().disabled(viewModel.isAiLoading).accessibilityIdentifier("ai.month")
+                            Spacer()
+                            if viewModel.isAiLoading {
+                                ProgressView()
+                                Button(zh ? "取消" : "Cancel") { viewModel.clearAnswer() }
+                            } else {
+                                Button {
+                                    editing = false
+                                    viewModel.analyze()
+                                } label: {
+                                    Label(zh ? "查询" : "Ask", systemImage: "arrow.up")
+                                }
+                                .pickbankGlassButton(prominent: true, tint: palette.accent)
+                                .disabled(viewModel.aiQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                    }.padding(18)
+                }
+                if viewModel.onlineEnabled {
+                    Text(zh ? "在线分析会发送问题、所选提示词和分类汇总。备注、账户名与逐笔明细保留在本机。" : "Online analysis sends your question, selected instructions and totals by category. Records and wallet names stay here.")
+                        .font(.footnote).foregroundStyle(palette.textSecondary)
+                }
+                if let reply = viewModel.answer { result(reply) }
+                else if !viewModel.isAiLoading {
+                    Label(zh ? "用引号标出关键词，例如「书店」，可在备注和分类中查找。" : "Put a phrase in quotes to search notes and categories.", systemImage: "text.magnifyingglass")
+                        .font(.subheadline).foregroundStyle(palette.textSecondary)
+                }
+            }
+            .foregroundStyle(palette.textPrimary).padding(20).frame(maxWidth: 680)
+        }
+        .sheet(isPresented: $showConfigSheet) { AiConfigSheetView(viewModel: viewModel).environment(\.sumPalette, palette) }
+    }
+
+    private func source(_ value: LedgerAnswer.Source) -> String {
+        switch value {
+        case .device, .noMatches: return zh ? "本机检索" : "On device"
+        case .online(let model): return model
+        case .fallback(let reason):
+            return (zh ? "已回到本机 · " : "On device · ") + reason.message(viewModel.language)
+        }
+    }
+
+    private func result(_ reply: LedgerAnswer) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(source(reply.source)).foregroundStyle(palette.accent).font(SumFont.mono(12))
+                .accessibilityIdentifier("ai.source")
+            Text(reply.question ?? (zh ? "本月洞察" : "Monthly insight")).font(.headline)
+            Text(reply.text).textSelection(.enabled).lineSpacing(5).accessibilityIdentifier("ai.answer")
+            if !reply.transactions.isEmpty {
+                Divider()
+                Text("\(reply.range) · \(reply.transactions.count) " + (zh ? "笔，最多显示 50 笔" : "records, showing up to 50"))
+                    .foregroundStyle(palette.textSecondary).font(.caption)
+                let categories = viewModel.categoriesById, wallets = viewModel.walletsById, tags = viewModel.tagsById
+                LazyVStack(spacing: 0) {
+                    ForEach(reply.transactions.prefix(50)) { row in
+                        TransactionRowView(tx: row, categoriesById: categories, walletsById: wallets, tagsById: tags)
                     }
                 }
             }
-            .padding(18)
-        }
-        .sheet(isPresented: $showConfigSheet) {
-            AiConfigSheetView(viewModel: viewModel)
-                .environment(\.sumPalette, palette)
         }
     }
 }

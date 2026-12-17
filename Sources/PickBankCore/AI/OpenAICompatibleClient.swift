@@ -1,321 +1,189 @@
+import CryptoKit
 import Foundation
 
-public enum AiClientError: LocalizedError, Sendable {
-    case missingApiKey
-    case invalidEndpoint
-    case httpError(Int, String)
-    case emptyResponse
+public enum AiClientError: LocalizedError, Sendable, Equatable {
+    case missingApiKey, invalidEndpoint, emptyResponse, invalidModel(String), httpError(Int), network, keychain
 
-    public var errorDescription: String? {
+    public var errorDescription: String? { message(.zhHans) }
+
+    public func message(_ language: AppLanguage) -> String {
+        let zh = language == .zhHans
         switch self {
-        case .missingApiKey: return "尚未配置 API Key，已为您切换本地离线智能分析。"
-        case .invalidEndpoint: return "AI 接口地址格式无效，请检查 Base URL。"
-        case .httpError(let code, let detail): return "AI 服务响应异常 (HTTP \(code))：\(detail)"
-        case .emptyResponse: return "AI 返回内容为空，请稍后重试。"
+        case .missingApiKey: return zh ? "请先填写 API Key。" : "Enter your API key first."
+        case .invalidEndpoint: return zh ? "请填写完整的 HTTPS 服务地址，不含查询参数或凭据。" : "Enter an HTTPS endpoint without credentials or query parameters."
+        case .invalidModel: return zh ? "请检查模型 ID。OpenRouter 仅支持 openrouter/free 或厂商/模型:free。" : "Check the model ID. Use openrouter/free or vendor/model:free on OpenRouter."
+        case .httpError(401), .httpError(403): return zh ? "请检查密钥和模型访问权限。" : "Check your key and model access."
+        case .httpError(402): return zh ? "当前模型不可用，未切换到付费模型。" : "Unavailable. No paid fallback was used."
+        case .httpError(429): return zh ? "请求已达限额，请稍后再试。" : "Rate limited. Try again later."
+        case .httpError(let code): return zh ? "服务暂不可用（HTTP \(code)）。" : "Service unavailable (HTTP \(code))."
+        case .emptyResponse: return zh ? "模型没有返回可用内容。" : "No usable answer was returned."
+        case .network: return zh ? "连接中断或超时。" : "Connection failed or timed out."
+        case .keychain: return zh ? "无法更新钥匙串，请解锁设备后重试。" : "Could not update Keychain. Unlock your device and try again."
         }
+    }
+}
+
+/// A validated service URL is the credential boundary. Display names and imported
+/// preferences must never be used to select a secret.
+public struct AiEndpoint: Sendable, Hashable {
+    public let url: URL
+    public let isOpenRouter: Bool
+    public let model: String
+    public static let router = "https://openrouter.ai/api/v1"
+    public static let freeModel = "openrouter/free"
+
+    public init(baseUrl: String, modelId: String, provider: String? = nil) throws {
+        let raw = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var parts = URLComponents(string: raw), parts.scheme?.lowercased() == "https",
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              !raw.contains("\\"), !raw.contains("%"), !raw.contains(where: \.isWhitespace),
+              !parts.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              !host.hasSuffix("."), !parts.path.contains("//") else { throw AiClientError.invalidEndpoint }
+        parts.scheme = "https"
+        parts.host = host
+        if parts.port == 443 { parts.port = nil }
+        let router = host == "openrouter.ai"
+        if let preset = AiModelPreset.builtInPresets.first(where: { $0.name == provider }),
+           URL(string: preset.baseUrl)?.host != host { throw AiClientError.invalidEndpoint }
+        if host.hasSuffix(".openrouter.ai") { throw AiClientError.invalidEndpoint }
+        var path = parts.path
+        while path.last == "/" { path.removeLast() }
+        if router {
+            guard parts.port == nil, ["", "/api", "/api/v1", "/api/v1/chat/completions"].contains(path) else {
+                throw AiClientError.invalidEndpoint
+            }
+            path = "/api/v1/chat/completions"
+        } else if !path.hasSuffix("/chat/completions") {
+            if path.range(of: #"/v[0-9]+$"#, options: .regularExpression) == nil { path += "/v1" }
+            path += "/chat/completions"
+        }
+        parts.path = path
+        guard let url = parts.url else { throw AiClientError.invalidEndpoint }
+        var model = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if router && model.isEmpty { model = Self.freeModel }
+        guard !model.isEmpty, model.count <= 200, !model.contains(where: \.isWhitespace),
+              !router || Self.isFreeModel(model) else { throw AiClientError.invalidModel(model) }
+        self.url = url
+        self.model = model
+        isOpenRouter = router
+    }
+
+    public static func isFreeModel(_ id: String) -> Bool {
+        id == freeModel || id.range(of: #"^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+:free$"#, options: .regularExpression) != nil
+    }
+
+    public var secretAccount: String {
+        "ai.endpoint." + SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+public struct AiCompletion: Sendable, Equatable {
+    public let text: String
+    public let model: String
+}
+
+private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
 
 public struct OpenAICompatibleClient: Sendable {
     private let session: URLSession
-
-    public init(session: URLSession = .shared) {
-        self.session = session
-    }
+    public init(session: URLSession = URLSession(configuration: .ephemeral)) { self.session = session }
 
     public func testConnection(baseUrl: String, modelId: String, apiKey: String) async throws -> String {
-        return try await chat(
-            baseUrl: baseUrl,
-            modelId: modelId,
-            apiKey: apiKey,
-            systemPrompt: "You are a connectivity test assistant.",
-            userPrompt: "Reply with exactly: PickBank AI Ready."
-        )
+        try await chat(baseUrl: baseUrl, modelId: modelId, apiKey: apiKey, systemPrompt: "Connectivity test.",
+                       userPrompt: "Reply with exactly PickBank AI Ready.")
     }
 
-    public func chat(
-        baseUrl: String,
-        modelId: String,
-        apiKey: String,
-        systemPrompt: String,
-        userPrompt: String
-    ) async throws -> String {
+    public func chat(baseUrl: String, modelId: String, apiKey: String, systemPrompt: String, userPrompt: String) async throws -> String {
+        let endpoint = try AiEndpoint(baseUrl: baseUrl, modelId: modelId)
+        return try await complete(endpoint: endpoint, apiKey: apiKey, systemPrompt: systemPrompt, userPrompt: userPrompt).text
+    }
+
+    public func complete(endpoint: AiEndpoint, apiKey: String, systemPrompt: String, userPrompt: String) async throws -> AiCompletion {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { throw AiClientError.missingApiKey }
-
-        var cleanBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        while cleanBase.hasSuffix("/") { cleanBase.removeLast() }
-        let endpointString = cleanBase.hasSuffix("/chat/completions")
-            ? cleanBase
-            : (cleanBase.hasSuffix("/v1") ? "\(cleanBase)/chat/completions" : "\(cleanBase)/v1/chat/completions")
-
-        guard let url = URL(string: endpointString) else { throw AiClientError.invalidEndpoint }
-
-        struct Msg: Encodable { let role: String; let content: String }
-        struct Req: Encodable { let model: String; let messages: [Msg]; let temperature: Double }
-
-        var request = URLRequest(url: url)
+        guard !key.isEmpty, key.unicodeScalars.allSatisfy({ (33...126).contains($0.value) }) else { throw AiClientError.missingApiKey }
+        struct Message: Encodable { let role: String; let content: String }
+        struct Policy: Encodable { let data_collection = "deny" }
+        struct Request: Encodable {
+            let model: String
+            let messages: [Message]
+            let provider: Policy?
+            let max_tokens = 800
+        }
+        var request = URLRequest(url: endpoint.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 35)
         request.httpMethod = "POST"
-        request.timeoutInterval = 45
+        request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONEncoder().encode(Req(
-            model: modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "deepseek-chat" : modelId,
-            messages: [
-                Msg(role: "system", content: systemPrompt),
-                Msg(role: "user", content: userPrompt)
-            ],
-            temperature: 0.4
+        if endpoint.isOpenRouter { request.setValue("PickBank", forHTTPHeaderField: "X-OpenRouter-Title") }
+        request.httpBody = try JSONEncoder().encode(Request(
+            model: endpoint.model, messages: [
+                Message(role: "system", content: systemPrompt), Message(role: "user", content: userPrompt)
+            ], provider: endpoint.isOpenRouter ? Policy() : nil
         ))
-
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw AiClientError.invalidEndpoint
-        }
-        guard (200...299).contains(http.statusCode) else {
-            let errText = String(data: data.prefix(300), encoding: .utf8) ?? "Unknown error"
-            throw AiClientError.httpError(http.statusCode, errText)
-        }
-
-        struct Resp: Decodable {
+        let (bytes, http) = try await send(request)
+        struct Response: Decodable {
             struct Choice: Decodable {
-                struct Msg: Decodable { let content: String? }
-                let message: Msg
+                struct Message: Decodable { let content: String? }
+                let message: Message?
+                let finish_reason: String?
             }
-            let choices: [Choice]
+            struct Failure: Decodable { let code: Int? }
+            let choices: [Choice]?
+            let model: String?
+            let error: Failure?
         }
-
-        let decoded = try JSONDecoder().decode(Resp.self, from: data)
-        guard let content = decoded.choices.first?.message.content?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !content.isEmpty else {
-            throw AiClientError.emptyResponse
-        }
-        return content
+        guard let result = try? JSONDecoder().decode(Response.self, from: bytes) else { throw AiClientError.emptyResponse }
+        if let error = result.error { throw AiClientError.httpError(error.code ?? http.statusCode) }
+        guard let choice = result.choices?.first,
+              !["error", "content_filter", "length"].contains(choice.finish_reason ?? ""),
+              let content = choice.message?.content?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !content.isEmpty else { throw AiClientError.emptyResponse }
+        return AiCompletion(text: content, model: result.model?.isEmpty == false ? result.model! : endpoint.model)
     }
 
-    public static func buildLedgerContextPrompt(report: SummaryReport, question: String?) -> String {
-        let expStr = MoneyFormatter.formatYuan(cents: report.totalExpenseCents)
-        let incStr = MoneyFormatter.formatYuan(cents: report.totalIncomeCents)
-        let topCats = report.expenseShares.prefix(5).map { share in
-            let pct = Int((share.percentage * 100).rounded())
-            return "• \(share.name): \(MoneyFormatter.formatYuan(cents: share.amountCents)) (\(pct)%)"
-        }.joined(separator: "\n")
-
-        let recentSample = report.periodTransactions.prefix(20).map { tx in
-            let df = DateFormatter()
-            df.dateFormat = "MM-dd HH:mm"
-            let d = df.string(from: PickBankClock.date(fromMs: tx.createdAt))
-            return "[\(d)] \(tx.type.zhLabel) \(tx.categoryNameSnapshot) \(MoneyFormatter.formatYuan(cents: tx.amountCents)) \(tx.note ?? "")"
-        }.joined(separator: "\n")
-
-        return """
-        统计周期：\(report.rangeLabel)
-        总支出：\(expStr)（上周期：\(MoneyFormatter.formatYuan(cents: report.previousExpenseCents))）
-        总收入：\(incStr)（上周期：\(MoneyFormatter.formatYuan(cents: report.previousIncomeCents))）
-        主要支出分类：
-        \(topCats.isEmpty ? "暂无支出" : topCats)
-
-        近期代表账目（最多20笔）：
-        \(recentSample.isEmpty ? "暂无记录" : recentSample)
-
-        \(question.map { "用户提问：\($0)" } ?? "请输出简明清晰的中文财务观察与可执行建议。")
-        """
+    /// Explicit, unauthenticated catalog refresh. No key, question or ledger is sent.
+    public func freeModels() async throws -> [String] {
+        var request = URLRequest(url: URL(string: "https://openrouter.ai/api/v1/models")!, timeoutInterval: 15)
+        request.httpShouldHandleCookies = false
+        let (data, _) = try await send(request)
+        struct Listing: Decodable {
+            struct Model: Decodable {
+                struct Price: Decodable { let prompt: String?; let completion: String? }
+                struct Architecture: Decodable { let output_modalities: [String]? }
+                let id: String
+                let pricing: Price?
+                let architecture: Architecture?
+            }
+            let data: [Model]
+        }
+        guard let list = try? JSONDecoder().decode(Listing.self, from: data) else { throw AiClientError.emptyResponse }
+        let models = list.data.filter {
+            $0.id != AiEndpoint.freeModel && AiEndpoint.isFreeModel($0.id)
+            && Double($0.pricing?.prompt ?? "") == 0 && Double($0.pricing?.completion ?? "") == 0
+            && $0.architecture?.output_modalities?.contains("text") != false
+        }
+        return [AiEndpoint.freeModel] + Set(models.map(\.id)).sorted()
     }
 
-    /// Deterministic offline financial insight generator when user hasn't configured an API key yet.
-    public static func offlineInsight(for report: SummaryReport, question: String? = nil) -> String {
-        let exp = report.totalExpenseCents
-        let inc = report.totalIncomeCents
-        let net = inc - exp
-        let netLabel = net >= 0 ? "净结余 \(MoneyFormatter.formatYuan(cents: net))" : "超支 \(MoneyFormatter.formatYuan(cents: abs(net)))"
-
-        var lines: [String] = [
-            "【离线本地洞察 · \(report.rangeLabel)】",
-            "• 收支概览：支出 \(MoneyFormatter.formatYuan(cents: exp))，收入 \(MoneyFormatter.formatYuan(cents: inc))，\(netLabel)。"
-        ]
-        if let top = report.expenseShares.first {
-            let pct = Int((top.percentage * 100).rounded())
-            lines.append("• 核心支出项：「\(top.name)」占比最高，达 \(pct)%（\(MoneyFormatter.formatYuan(cents: top.amountCents))）。")
+    private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
+        do {
+            let (bytes, response) = try await session.data(for: request, delegate: NoRedirect())
+            try Task.checkCancellation()
+            guard let http = response as? HTTPURLResponse, http.url == request.url else { throw AiClientError.invalidEndpoint }
+            guard (200..<300).contains(http.statusCode) else { throw AiClientError.httpError(http.statusCode) }
+            return (bytes, http)
+        } catch let error as AiClientError { throw error }
+        catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            throw AiClientError.network
         }
-        if report.previousExpenseCents > 0 {
-            let diff = exp - report.previousExpenseCents
-            let pct = Int((Double(abs(diff)) / Double(report.previousExpenseCents) * 100).rounded())
-            let dir = diff >= 0 ? "上升" : "下降"
-            lines.append("• 环比变化：较上周期（\(report.previousRangeLabel)）支出\(dir) \(pct)%（\(MoneyFormatter.formatYuan(cents: abs(diff)))）。")
-        }
-        if let q = question, !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let matching = report.periodTransactions.filter {
-                $0.categoryNameSnapshot.localizedCaseInsensitiveContains(q) ||
-                ($0.note?.localizedCaseInsensitiveContains(q) ?? false)
-            }
-            if !matching.isEmpty {
-                let sum = matching.reduce(Int64(0)) { $0 + $1.amountCents }
-                lines.append("• 关键词匹配：共找到 \(matching.count) 笔相关记录，合计 \(MoneyFormatter.formatYuan(cents: sum))。")
-            } else {
-                lines.append("• 提示：如需语义级自然语言财务推理，可在「AI 设置」填入您的 DeepSeek / OpenAI / Kimi API Key。")
-            }
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    public static func offlineQuestionAnswer(result: AiLocalQueryResult) -> String {
-        var lines: [String] = [
-            "【本地检索报告 · \(result.rangeLabel)】",
-            "• 命中记录：共 \(result.matchedTransactions.count) 笔（关键词：\(result.keywords.isEmpty ? "全量范围" : result.keywords.joined(separator: "、"))）",
-            "• 合计支出：\(MoneyFormatter.formatYuan(cents: result.totalExpenseCents))",
-            "• 合计收入：\(MoneyFormatter.formatYuan(cents: result.totalIncomeCents))"
-        ]
-        if result.matchedTransactions.isEmpty {
-            lines.append("• 说明：该时间范围与关键词下未查到匹配账目。")
-        } else {
-            lines.append("• 明细摘要：")
-            let df = DateFormatter()
-            df.dateFormat = "MM-dd HH:mm"
-            for tx in result.matchedTransactions.prefix(8) {
-                let d = df.string(from: PickBankClock.date(fromMs: tx.createdAt))
-                let sign = tx.type == .income ? "+" : "-"
-                let notePart = (tx.note?.isEmpty == false) ? " · \(tx.note!)" : ""
-                lines.append("  - [\(d)] \(tx.categoryNameSnapshot) \(sign)\(MoneyFormatter.formatYuan(cents: tx.amountCents))\(notePart)")
-            }
-        }
-        return lines.joined(separator: "\n")
-    }
-}
-
-public struct AiLocalQueryResult: Sendable, Hashable {
-    public let startMs: Int64
-    public let endMs: Int64
-    public let rangeLabel: String
-    public let keywords: [String]
-    public let typeFilter: TransactionType?
-    public let matchedTransactions: [TransactionRecord]
-    public let totalExpenseCents: Int64
-    public let totalIncomeCents: Int64
-    public let contextPrompt: String
-}
-
-/// Faithful Swift port of Android `AiAssistantViewModel.parseQuery` & local DB search before LLM call.
-public enum AiLocalQueryEngine {
-    public static func execute(
-        question: String,
-        transactions: [TransactionRecord],
-        categoriesById: [String: CategoryRecord],
-        now: Date = Date(),
-        calendar: Calendar = .current
-    ) -> AiLocalQueryResult {
-        let lower = question.lowercased()
-        let todayStart = calendar.startOfDay(for: now)
-
-        let (start, end, rangeLabel): (Date, Date, String) = {
-            if question.contains("去年的今天") {
-                let target = calendar.date(byAdding: .year, value: -1, to: todayStart)!
-                return (target, calendar.date(byAdding: .day, value: 1, to: target)!, "去年的今天")
-            } else if question.contains("昨天") || lower.contains("yesterday") {
-                let y = calendar.date(byAdding: .day, value: -1, to: todayStart)!
-                return (y, todayStart, "昨天")
-            } else if question.contains("今天") || lower.contains("today") {
-                return (todayStart, calendar.date(byAdding: .day, value: 1, to: todayStart)!, "今天")
-            } else if question.contains("最近7天") || question.contains("近7天") || question.contains("近七天") {
-                let s = calendar.date(byAdding: .day, value: -6, to: todayStart)!
-                return (s, calendar.date(byAdding: .day, value: 1, to: todayStart)!, "最近 7 天")
-            } else if question.contains("最近30天") || question.contains("近30天") {
-                let s = calendar.date(byAdding: .day, value: -29, to: todayStart)!
-                return (s, calendar.date(byAdding: .day, value: 1, to: todayStart)!, "最近 30 天")
-            } else if question.contains("上个月") || question.contains("上月") || lower.contains("last month") {
-                let lm = calendar.date(byAdding: .month, value: -1, to: now)!
-                let b = SummaryAnalyticsEngine.rangeBounds(period: .month, anchorDate: lm, calendar: calendar)
-                return (b.start, b.end, "上个月")
-            } else if question.contains("本周") || question.contains("这周") || lower.contains("this week") {
-                let b = SummaryAnalyticsEngine.rangeBounds(period: .week, anchorDate: now, calendar: calendar)
-                return (b.start, b.end, "本周")
-            } else if question.contains("去年") || lower.contains("last year") {
-                let ly = calendar.date(byAdding: .year, value: -1, to: now)!
-                let b = SummaryAnalyticsEngine.rangeBounds(period: .year, anchorDate: ly, calendar: calendar)
-                return (b.start, b.end, "去年")
-            } else if question.contains("今年") || lower.contains("this year") {
-                let b = SummaryAnalyticsEngine.rangeBounds(period: .year, anchorDate: now, calendar: calendar)
-                return (b.start, b.end, "今年")
-            } else {
-                let b = SummaryAnalyticsEngine.rangeBounds(period: .month, anchorDate: now, calendar: calendar)
-                return (b.start, b.end, "本月")
-            }
-        }()
-
-        let sMs = PickBankClock.ms(from: start)
-        let eMs = PickBankClock.ms(from: end)
-
-        let typeFilter: TransactionType?
-        if question.contains("收入") || question.contains("进账") || question.contains("工资") {
-            typeFilter = .income
-        } else if question.contains("支出") || question.contains("花费") || question.contains("花了") || question.contains("消费") {
-            typeFilter = .expense
-        } else {
-            typeFilter = nil
-        }
-
-        // Extract meaningful entity/category keywords from known categories + non-stopword nouns
-        var keywords: [String] = []
-        for cat in categoriesById.values {
-            if question.localizedCaseInsensitiveContains(cat.name) && !keywords.contains(cat.name) {
-                keywords.append(cat.name)
-            }
-        }
-        let sampleObjects = ["咖啡", "奶茶", "外卖", "打车", "地铁", "房租", "超市", "电影", "火锅", "机票", "水电", "咖啡豆", "拿铁", "coffee", "uber", "taxi", "lunch", "dinner", "ramen"]
-        for obj in sampleObjects {
-            if lower.contains(obj.lowercased()) && !keywords.contains(obj) {
-                keywords.append(obj)
-            }
-        }
-
-        let inRange = transactions.filter { tx in
-            guard tx.createdAt >= sMs && tx.createdAt < eMs else { return false }
-            if let typeFilter, tx.type != typeFilter { return false }
-            return true
-        }
-
-        let matched: [TransactionRecord]
-        if keywords.isEmpty {
-            matched = inRange.sorted { $0.createdAt > $1.createdAt }
-        } else {
-            matched = inRange.filter { tx in
-                let catName = tx.resolvedCategoryName(categoriesById: categoriesById)
-                return keywords.contains { kw in
-                    catName.localizedCaseInsensitiveContains(kw) ||
-                    (tx.note?.localizedCaseInsensitiveContains(kw) ?? false) ||
-                    (tx.rawInput?.localizedCaseInsensitiveContains(kw) ?? false)
-                }
-            }.sorted { $0.createdAt > $1.createdAt }
-        }
-
-        let exp = matched.filter { $0.type == .expense }.reduce(Int64(0)) { $0 + $1.amountCents }
-        let inc = matched.filter { $0.type == .income }.reduce(Int64(0)) { $0 + $1.amountCents }
-
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd HH:mm"
-        let header = """
-        用户问题：\(question)
-        本地解析时间：\(rangeLabel)（\(df.string(from: start)) 至 \(df.string(from: end))）
-        本地解析关键词：\(keywords.isEmpty ? "无" : keywords.joined(separator: "、"))
-        命中条数：\(matched.count)
-        支出总额：\(MoneyFormatter.formatYuan(cents: exp))
-        收入总额：\(MoneyFormatter.formatYuan(cents: inc))
-        """
-        let lines = matched.prefix(120).enumerated().map { idx, tx in
-            let cat = tx.resolvedCategoryName(categoriesById: categoriesById)
-            return "\(idx + 1). \(df.string(from: PickBankClock.date(fromMs: tx.createdAt))) | \(tx.type.zhLabel) | \(cat) | \(MoneyFormatter.formatYuan(cents: tx.amountCents)) | \(tx.note ?? tx.rawInput ?? "")"
-        }.joined(separator: "\n")
-
-        let prompt = String("\(header)\n\n命中明细：\n\(lines.isEmpty ? "无" : lines)".prefix(24_000))
-        return AiLocalQueryResult(
-            startMs: sMs,
-            endMs: eMs,
-            rangeLabel: rangeLabel,
-            keywords: keywords,
-            typeFilter: typeFilter,
-            matchedTransactions: matched,
-            totalExpenseCents: exp,
-            totalIncomeCents: inc,
-            contextPrompt: prompt
-        )
     }
 }

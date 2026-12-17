@@ -8,6 +8,7 @@ public enum RootDestination: String, CaseIterable, Identifiable, Hashable {
     case summary
     case details
     case ai
+    case cardex
     case categories
     case pet
     case dataCenter
@@ -24,6 +25,8 @@ public enum RootDestination: String, CaseIterable, Identifiable, Hashable {
         case (.details, .en): return "Details"
         case (.ai, .zhHans): return "问账"
         case (.ai, .en): return "AI"
+        case (.cardex, .zhHans): return "卡藏"
+        case (.cardex, .en): return "Cardex"
         case (.categories, .zhHans): return "分类"
         case (.categories, .en): return "Categories"
         case (.pet, .zhHans): return "伙伴"
@@ -39,6 +42,7 @@ public enum RootDestination: String, CaseIterable, Identifiable, Hashable {
         case .summary: return "chart.pie.fill"
         case .details: return "list.bullet.rectangle.portrait.fill"
         case .ai: return "brain.head.profile"
+        case .cardex: return "rectangle.stack.fill"
         case .categories: return "square.grid.2x2.fill"
         case .pet: return "pawprint.fill"
         case .dataCenter: return "externaldrive.badge.checkmark"
@@ -81,7 +85,14 @@ public final class AppViewModel: ObservableObject {
     )
 
     @Published public var selectedTab: RootDestination = .home
-    @Published public var selectedWalletFilterId: String? = nil
+    @Published public var selectedWalletFilterId: String? {
+        didSet {
+            if oldValue != selectedWalletFilterId { clearAnswer() }
+        }
+    }
+    @Published public private(set) var catalog: CardexCatalog?
+    @Published public private(set) var cardexIsLoaded = false
+    private var bootstrapping = false
 
     // Home NLP & Manual Entry
     @Published public var nlpInputText: String = ""
@@ -101,14 +112,11 @@ public final class AppViewModel: ObservableObject {
     @Published public var selectedSummaryDayBucket: SummaryBucketPoint? = nil
 
     // AI State
-    @Published public var aiApiKey: String = ""
-    @Published public var aiAdvice: String = ""
-    @Published public var aiQuestion: String = ""
-    @Published public var aiQuestionAnswer: String = ""
-    @Published public var aiLocalQueryResult: AiLocalQueryResult? = nil
-    @Published public var isAiLoading = false
-    @Published public var aiTestStatus: String? = nil
-    @Published public var aiQaTestStatus: String? = nil
+    @Published public var aiQuestion = ""
+    @Published public private(set) var answer: LedgerAnswer?
+    @Published public private(set) var onlineEnabled = false
+    @Published public private(set) var isAiLoading = false
+    private var questionTask: Task<Void, Never>?
 
     // Pet State, Habitat & Encounter
     @Published public var selectedPetId: String? = nil
@@ -138,33 +146,42 @@ public final class AppViewModel: ObservableObject {
     public let store: PickBankStore
     public let scheduler: AutoBackupScheduler
     private let secretStore: SecretStoring
-    private let aiClient = OpenAICompatibleClient()
+    let assistant: LedgerAssistant
     private let nlpEngine = NlpParseEngine()
 
-    public init() {
+    public init(directory: URL? = nil, secrets: any SecretStoring = KeychainHelper(),
+                client: OpenAICompatibleClient = OpenAICompatibleClient(), autoStart: Bool = true) {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let baseDir = docs.appendingPathComponent("PickBank", isDirectory: true)
+        let baseDir = directory ?? docs.appendingPathComponent("PickBank", isDirectory: true)
         do {
             self.store = try PickBankStore(baseDirectory: baseDir)
         } catch {
             let fallback = FileManager.default.temporaryDirectory.appendingPathComponent("PickBankFallback", isDirectory: true)
             self.store = try! PickBankStore(baseDirectory: fallback)
         }
-        self.scheduler = AutoBackupScheduler(store: self.store)
-        self.secretStore = KeychainHelper()
+        self.scheduler = AutoBackupScheduler(store: self.store, secrets: secrets)
+        self.secretStore = secrets
+        self.assistant = LedgerAssistant(secrets: secrets, client: client)
         self.petManifest = PickBankBundle.loadManifest()
-        Task { await bootstrap() }
+        if autoStart { Task { await bootstrap() } }
     }
 
     public func bootstrap() async {
+        guard !bootstrapping else { return }
+        bootstrapping = true
+        defer { bootstrapping = false }
         do {
             _ = try await store.processDueRecurringRules()
             _ = try await store.settleCompletedPetDays()
             await reloadAll()
-            self.aiApiKey = secretStore.loadSecret(account: "ai_api_key") ?? ""
-            self.backupPasswordDraft = secretStore.loadSecret(account: "auto_backup_pwd") ?? ""
-            self.isLoaded = true
+            onlineEnabled = assistant.credentials.isEnabled(snapshot.preferences.aiEndpoint)
+            backupPasswordDraft = secretStore.loadSecret(account: "auto_backup_pwd") ?? ""
+            isLoaded = true
+            if catalog == nil {
+                catalog = await Task.detached(priority: .utility) { CardexCatalogStore.loadCatalog() }.value
+                cardexIsLoaded = true
+            }
             await triggerScheduledBackupIfDue(onBackground: false)
         } catch {
             showToast(message: "初始化失败：\(error.localizedDescription)")
@@ -177,6 +194,12 @@ public final class AppViewModel: ObservableObject {
             let cfg = try await store.loadBackupSchedule()
             let snaps = try await scheduler.listSnapshots()
             let breakdown = try await DataGovernanceService.computeStorageBreakdown(store: store, scheduler: scheduler)
+            if let id = selectedWalletFilterId, !snap.wallets.contains(where: { $0.id == id }) {
+                selectedWalletFilterId = nil
+            }
+            if snap.transactions != snapshot.transactions || snap.preferences.aiEndpoint != snapshot.preferences.aiEndpoint {
+                clearAnswer()
+            }
             self.snapshot = snap
             self.backupConfig = cfg
             self.snapshotsList = snaps
@@ -228,6 +251,46 @@ public final class AppViewModel: ObservableObject {
     public var filteredTransactions: [TransactionRecord] {
         guard let wid = selectedWalletFilterId else { return snapshot.transactions }
         return snapshot.transactions.filter { $0.walletId == wid }
+    }
+
+    private func editPreferences(_ update: @Sendable (inout AppPreferences) -> Void) async {
+        do { snapshot.preferences = try await store.editPreferences(update) }
+        catch { showToast(message: error.localizedDescription) }
+    }
+
+    public func toggleCardexFavorite(_ card: CardexCard) async {
+        await editPreferences { prefs in
+            if prefs.cardexFavoriteIds.contains(card.id) {
+                prefs.cardexFavoriteIds.removeAll { $0 == card.id }
+            } else {
+                prefs.cardexFavoriteIds.insert(card.id, at: 0)
+            }
+            prefs.cardexSelectedId = card.id
+        }
+    }
+
+    public func selectCardex(_ card: CardexCard) async {
+        guard snapshot.preferences.cardexSelectedId != card.id else { return }
+        await editPreferences { $0.cardexSelectedId = card.id }
+    }
+
+    public func setDesign(_ card: CardexCard?, walletID: String, newName: String? = nil) async throws {
+        snapshot.wallets = try await store.setCardDesign(card?.id, walletID: walletID, newWalletName: newName)
+        if let card {
+            selectedWalletFilterId = walletID
+            await selectCardex(card)
+        }
+    }
+
+    public func openWallet(_ id: String, ask: Bool) {
+        guard snapshot.wallets.contains(where: { $0.id == id }) else { return }
+        selectedWalletFilterId = id
+        if ask {
+            selectedTab = .ai
+        } else {
+            editingTransaction = nil
+            showManualSheet = true
+        }
     }
 
     public var currentMonthSummary: SummaryReport {
@@ -296,21 +359,16 @@ public final class AppViewModel: ObservableObject {
     // MARK: - Theme & Language
 
     public func toggleTheme() async {
-        var prefs = snapshot.preferences
-        prefs.themeMode = (prefs.themeMode == .classic) ? .hermes : .classic
         themeRevealTrigger += 1
-        try? await store.savePreferences(prefs)
-        await reloadAll()
+        await editPreferences { $0.themeMode = $0.themeMode == .classic ? .hermes : .classic }
         if snapshot.petState.settings.behaviorPreferences.hapticsEnabled {
             Haptics.medium()
         }
     }
 
     public func setLanguage(_ lang: AppLanguage) async {
-        var prefs = snapshot.preferences
-        prefs.language = lang
-        try? await store.savePreferences(prefs)
-        await reloadAll()
+        await editPreferences { $0.language = lang }
+        clearAnswer()
         Haptics.light()
     }
 
@@ -496,157 +554,83 @@ public final class AppViewModel: ObservableObject {
 
     // MARK: - AI Assistant & Prompt Presets
 
-    public func saveAiConfig(providerName: String, baseUrl: String, modelId: String, apiKey: String) async {
-        var prefs = snapshot.preferences
-        prefs.selectedAiProviderName = providerName
-        prefs.customAiBaseUrl = baseUrl
-        prefs.aiModelId = modelId
-        try? await store.savePreferences(prefs)
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedKey.isEmpty {
-            secretStore.deleteSecret(account: "ai_api_key")
-        } else {
-            try? secretStore.saveSecret(trimmedKey, account: "ai_api_key")
+    public func saveAiConfig(providerName: String, baseUrl: String, modelId: String,
+                             apiKey: String, enabled: Bool, forget: Bool) async throws {
+        let endpoint = try AiEndpoint(baseUrl: baseUrl, modelId: modelId, provider: providerName)
+        try assistant.credentials.authorize(endpoint, key: apiKey, enabled: enabled, forget: forget)
+        do {
+            snapshot.preferences = try await store.editPreferences {
+                $0.selectedAiProviderName = providerName
+                $0.customAiBaseUrl = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                $0.aiModelId = endpoint.model
+            }
+            onlineEnabled = enabled
+            clearAnswer()
+        } catch {
+            onlineEnabled = false
+            try assistant.credentials.disable()
+            throw error
         }
-        self.aiApiKey = trimmedKey
-        await reloadAll()
-        showToast(message: "AI 配置已保存至本地钥匙串")
+    }
+
+    private func disableOnlineAccess() throws {
+        clearAnswer()
+        aiQuestion = ""
+        onlineEnabled = false
+        try assistant.credentials.disable()
+    }
+
+    public func clearAnswer() {
+        questionTask?.cancel()
+        questionTask = nil
+        answer = nil
+        isAiLoading = false
+    }
+
+    public func analyze(monthly: Bool = false) {
+        let question = aiQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard monthly || !question.isEmpty else { return }
+        clearAnswer()
+        isAiLoading = true
+        questionTask = Task { [assistant, snapshot, selectedWalletFilterId, onlineEnabled] in
+            defer { if !Task.isCancelled { isAiLoading = false } }
+            do {
+                let reply = try await assistant.answer(question: monthly ? nil : question, snapshot: snapshot,
+                                                       walletID: selectedWalletFilterId, online: onlineEnabled)
+                try Task.checkCancellation()
+                answer = reply
+            } catch is CancellationError { }
+            catch { if !Task.isCancelled { showToast(message: error.localizedDescription) } }
+        }
     }
 
     public func selectPromptPreset(id: String) async {
-        var prefs = snapshot.preferences
-        prefs.selectedPromptPresetId = id
-        try? await store.savePreferences(prefs)
-        await reloadAll()
+        await editPreferences { $0.selectedPromptPresetId = id }
     }
 
     public func savePromptPreset(editingId: String?, name: String, prompt: String) async {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, !trimmedPrompt.isEmpty else { return }
-        var prefs = snapshot.preferences
-        if let editingId, let idx = prefs.promptPresets.firstIndex(where: { $0.id == editingId }) {
-            prefs.promptPresets[idx].name = trimmedName
-            prefs.promptPresets[idx].prompt = trimmedPrompt
-        } else {
-            let item = AiPromptPreset(name: trimmedName, prompt: trimmedPrompt, builtIn: false)
-            prefs.promptPresets.append(item)
-            prefs.selectedPromptPresetId = item.id
+        await editPreferences { prefs in
+            if let editingId, let idx = prefs.promptPresets.firstIndex(where: { $0.id == editingId }) {
+                prefs.promptPresets[idx].name = trimmedName
+                prefs.promptPresets[idx].prompt = trimmedPrompt
+            } else {
+                let item = AiPromptPreset(name: trimmedName, prompt: trimmedPrompt, builtIn: false)
+                prefs.promptPresets.append(item)
+                prefs.selectedPromptPresetId = item.id
+            }
         }
-        try? await store.savePreferences(prefs)
-        await reloadAll()
     }
 
     public func deletePromptPreset(id: String) async {
-        var prefs = snapshot.preferences
-        guard let target = prefs.promptPresets.first(where: { $0.id == id }), !target.builtIn else { return }
-        prefs.promptPresets.removeAll { $0.id == id }
-        if prefs.selectedPromptPresetId == id {
-            prefs.selectedPromptPresetId = prefs.promptPresets.first?.id ?? "default"
-        }
-        try? await store.savePreferences(prefs)
-        await reloadAll()
-    }
-
-    public func runAiPeriodAdvice() async {
-        let report = activeSummaryReport
-        let trimmedKey = aiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedKey.isEmpty {
-            aiAdvice = OpenAICompatibleClient.offlineInsight(for: report)
-            return
-        }
-        isAiLoading = true
-        defer { isAiLoading = false }
-        let preset = snapshot.preferences.promptPresets.first { $0.id == snapshot.preferences.selectedPromptPresetId }
-            ?? AiPromptPreset.defaultPresets[0]
-        let prompt = OpenAICompatibleClient.buildLedgerContextPrompt(report: report, question: nil)
-        do {
-            aiAdvice = try await aiClient.chat(
-                baseUrl: snapshot.preferences.customAiBaseUrl,
-                modelId: snapshot.preferences.aiModelId,
-                apiKey: trimmedKey,
-                systemPrompt: preset.prompt,
-                userPrompt: prompt
-            )
-        } catch {
-            aiAdvice = OpenAICompatibleClient.offlineInsight(for: report) + "\n\n（在线 AI 调用回退提示：\(error.localizedDescription)）"
-        }
-    }
-
-    public func askAiQuestion() async {
-        let q = aiQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
-        let localRes = AiLocalQueryEngine.execute(
-            question: q,
-            transactions: snapshot.transactions,
-            categoriesById: categoriesById
-        )
-        self.aiLocalQueryResult = localRes
-
-        let trimmedKey = aiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedKey.isEmpty {
-            aiQuestionAnswer = OpenAICompatibleClient.offlineQuestionAnswer(result: localRes)
-            return
-        }
-        isAiLoading = true
-        defer { isAiLoading = false }
-        let preset = snapshot.preferences.promptPresets.first { $0.id == snapshot.preferences.selectedPromptPresetId }
-        let systemPrompt = """
-        你是 Pickbank 的 AI 问账助手。必须只依据提供的本地账单查询结果回答。
-        回答必须包含：查询范围、命中条数、收入/支出总额、关键明细。
-        如果没有命中记录，要明确说没有查到，不要编造。
-        \(preset?.prompt ?? "")
-        """
-        do {
-            aiQuestionAnswer = try await aiClient.chat(
-                baseUrl: snapshot.preferences.customAiBaseUrl,
-                modelId: snapshot.preferences.aiModelId,
-                apiKey: trimmedKey,
-                systemPrompt: systemPrompt,
-                userPrompt: localRes.contextPrompt
-            )
-        } catch {
-            aiQuestionAnswer = OpenAICompatibleClient.offlineQuestionAnswer(result: localRes)
-                + "\n\n（在线 AI 调用回退提示：\(error.localizedDescription)）"
-        }
-    }
-
-    public func testAiConnectivity() async {
-        aiTestStatus = "正在测试连接..."
-        do {
-            let reply = try await aiClient.testConnection(
-                baseUrl: snapshot.preferences.customAiBaseUrl,
-                modelId: snapshot.preferences.aiModelId,
-                apiKey: aiApiKey
-            )
-            aiTestStatus = "连接成功：\(reply)"
-        } catch {
-            aiTestStatus = error.localizedDescription
-        }
-    }
-
-    public func testAiQa() async {
-        aiQaTestStatus = "正在验证账本检索 + 问答管线..."
-        let sampleRes = AiLocalQueryEngine.execute(
-            question: "本月餐饮花了多少钱？",
-            transactions: snapshot.transactions,
-            categoriesById: categoriesById
-        )
-        if aiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            aiQaTestStatus = "离线检索正常：本月餐饮命中 \(sampleRes.matchedTransactions.count) 笔（合计 \(MoneyFormatter.formatYuan(cents: sampleRes.totalExpenseCents))），填入 API Key 即可解锁云端大模型回答。"
-            return
-        }
-        do {
-            let reply = try await aiClient.chat(
-                baseUrl: snapshot.preferences.customAiBaseUrl,
-                modelId: snapshot.preferences.aiModelId,
-                apiKey: aiApiKey,
-                systemPrompt: "你是记账助手，一句话概括提供的数据。",
-                userPrompt: sampleRes.contextPrompt
-            )
-            aiQaTestStatus = "问答验证通过：\(String(reply.prefix(80)))"
-        } catch {
-            aiQaTestStatus = "问答验证失败：\(error.localizedDescription)"
+        await editPreferences { prefs in
+            guard let target = prefs.promptPresets.first(where: { $0.id == id }), !target.builtIn else { return }
+            prefs.promptPresets.removeAll { $0.id == id }
+            if prefs.selectedPromptPresetId == id {
+                prefs.selectedPromptPresetId = prefs.promptPresets.first?.id ?? "default"
+            }
         }
     }
 
@@ -956,6 +940,7 @@ public final class AppViewModel: ObservableObject {
     public func executePendingImport(mode: ImportExecutionMode) async {
         guard let report = pendingImportReport else { return }
         do {
+            if mode == .cleanReplace && report.isNativeArchive { try disableOnlineAccess() }
             let result = try await UniversalImporter.applyImport(
                 report: report,
                 mode: mode,
@@ -1022,21 +1007,26 @@ public final class AppViewModel: ObservableObject {
 
     public func saveBackupScheduleConfig(_ cfg: BackupScheduleConfig, autoBackupPassword: String) async {
         let trimmed = autoBackupPassword.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            secretStore.deleteSecret(account: "auto_backup_pwd")
-        } else {
-            try? secretStore.saveSecret(trimmed, account: "auto_backup_pwd")
-        }
-        self.backupPasswordDraft = trimmed
-        var updated = cfg
-        if updated.encryptAutoBackups && trimmed.isEmpty {
-            updated.encryptAutoBackups = false
-        }
-        try? await store.saveBackupSchedule(updated)
-        try? await scheduler.enforceRetentionPolicy(maxAutoBackups: updated.maxRetainedAutoBackups)
-        await reloadAll()
-        Haptics.success()
-        showToast(message: "自动备份策略已更新")
+        do {
+            guard !cfg.encryptAutoBackups || !trimmed.isEmpty else {
+                showToast(message: "请设置加密密码，原备份策略未更改")
+                return
+            }
+            var updated = try await store.loadBackupSchedule()
+            updated.frequency = cfg.frequency
+            updated.preferredHour = cfg.preferredHour
+            updated.maxRetainedAutoBackups = cfg.maxRetainedAutoBackups
+            updated.encryptAutoBackups = cfg.encryptAutoBackups
+            if cfg.encryptAutoBackups {
+                try secretStore.saveSecret(trimmed, account: "auto_backup_pwd")
+                backupPasswordDraft = trimmed
+            }
+            try await store.saveBackupSchedule(updated)
+            try await scheduler.enforceRetentionPolicy(maxAutoBackups: updated.maxRetainedAutoBackups)
+            await reloadAll()
+            Haptics.success()
+            showToast(message: "自动备份策略已更新")
+        } catch { showToast(message: error.localizedDescription) }
     }
 
     private func buildExternalFolderWriter() -> ExternalFolderWriter? {
@@ -1090,11 +1080,24 @@ public final class AppViewModel: ObservableObject {
         await reloadAll()
     }
 
+    public func restoreSnapshot(id: String) async {
+        do {
+            try disableOnlineAccess()
+            _ = try await scheduler.restoreSnapshot(id: id, password: backupPasswordDraft)
+            await reloadAll()
+            Haptics.success()
+            showToast(message: "已从快照恢复，在线问账需重新开启")
+        } catch { showToast(message: error.localizedDescription) }
+    }
+
     public func performFactoryReset() async {
-        _ = try? await DataGovernanceService.factoryReset(store: store, scheduler: scheduler, createFinalBackup: true)
-        Haptics.warning()
-        showToast(message: "已重置账本（重置前快照已保留在时光机）")
-        await reloadAll()
+        do {
+            try disableOnlineAccess()
+            _ = try await DataGovernanceService.factoryReset(store: store, scheduler: scheduler, createFinalBackup: true)
+            Haptics.warning()
+            await reloadAll()
+            showToast(message: "已重置账本（重置前快照已保留在时光机）")
+        } catch { showToast(message: error.localizedDescription) }
     }
 
     public func showToast(message: String) {

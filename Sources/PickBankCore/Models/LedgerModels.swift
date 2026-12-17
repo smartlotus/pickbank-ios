@@ -71,6 +71,12 @@ public struct WalletAccount: Identifiable, Codable, Sendable, Hashable {
     public var initialBalanceCents: Int64
     public var isDefault: Bool
     public var sortOrder: Int
+    /// Cardex visual design only. Never a payment credential.
+    public var cardDesignId: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, icon, initialBalanceCents, isDefault, sortOrder, cardDesignId
+    }
 
     public init(
         id: String,
@@ -78,7 +84,8 @@ public struct WalletAccount: Identifiable, Codable, Sendable, Hashable {
         icon: String,
         initialBalanceCents: Int64 = 0,
         isDefault: Bool = false,
-        sortOrder: Int = 0
+        sortOrder: Int = 0,
+        cardDesignId: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -86,6 +93,25 @@ public struct WalletAccount: Identifiable, Codable, Sendable, Hashable {
         self.initialBalanceCents = initialBalanceCents
         self.isDefault = isDefault
         self.sortOrder = sortOrder
+        self.cardDesignId = cardDesignId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        icon = try c.decode(String.self, forKey: .icon)
+        initialBalanceCents = try c.decodeIfPresent(Int64.self, forKey: .initialBalanceCents) ?? 0
+        isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
+        cardDesignId = try c.decodeIfPresent(String.self, forKey: .cardDesignId)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id); try c.encode(name, forKey: .name); try c.encode(icon, forKey: .icon)
+        try c.encode(initialBalanceCents, forKey: .initialBalanceCents); try c.encode(isDefault, forKey: .isDefault)
+        try c.encode(sortOrder, forKey: .sortOrder); try c.encodeIfPresent(cardDesignId, forKey: .cardDesignId)
     }
 }
 

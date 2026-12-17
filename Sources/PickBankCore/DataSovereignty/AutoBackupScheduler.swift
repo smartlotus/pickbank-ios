@@ -15,7 +15,10 @@ public actor AutoBackupScheduler {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
-    public init(store: PickBankStore) {
+    private let secrets: any SecretStoring
+
+    public init(store: PickBankStore, secrets: any SecretStoring = KeychainHelper()) {
+        self.secrets = secrets
         self.store = store
         self.indexURL = store.backupsDirectory.appendingPathComponent("backups_index.json")
         let enc = JSONEncoder()
@@ -35,9 +38,12 @@ public actor AutoBackupScheduler {
         pin: Bool = false,
         externalWriter: ExternalFolderWriter? = nil
     ) async throws -> BackupSnapshotMetadata {
-        try await store.checkpointWAL()
-        let snapshot = try await store.loadSnapshot()
+        let schedule = try await store.loadBackupSchedule()
+        let fallback = schedule.encryptAutoBackups ? secrets.loadSecret(account: "auto_backup_pwd") : nil
+        let cleanPwd = (password ?? fallback)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if schedule.encryptAutoBackups && cleanPwd?.isEmpty != false { throw ArchiveCodecError.emptyPassword }
         let nowMs = PickBankClock.nowMs()
+        let snapshot = try await store.loadSnapshot()
 
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
@@ -46,7 +52,6 @@ public actor AutoBackupScheduler {
 
         let snapshotId = UUID().uuidString
         let shortId = String(snapshotId.prefix(6)).lowercased()
-        let cleanPwd = password?.trimmingCharacters(in: .whitespacesAndNewlines)
         let isEncrypted = (cleanPwd?.isEmpty == false)
         let ext = isEncrypted ? "pickbank.enc.json" : "pickbank.json"
         let tag = trigger.rawValue.lowercased()
@@ -103,6 +108,8 @@ public actor AutoBackupScheduler {
         }
         let url = store.backupsDirectory.appendingPathComponent(meta.fileName)
         let data = try Data(contentsOf: url)
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard hash == meta.sha256 else { throw ArchiveCodecError.checksumMismatch }
         return (meta, data, url)
     }
 
@@ -120,7 +127,7 @@ public actor AutoBackupScheduler {
         var list = try reconcileDiskIndex()
         guard let idx = list.firstIndex(where: { $0.id == id }) else { return }
         let fileURL = store.backupsDirectory.appendingPathComponent(list[idx].fileName)
-        try? FileManager.default.removeItem(at: fileURL)
+        try FileManager.default.removeItem(at: fileURL)
         list.remove(at: idx)
         try saveIndex(list)
     }
@@ -131,9 +138,6 @@ public actor AutoBackupScheduler {
         createSafetySnapshotFirst: Bool = true
     ) async throws -> ImportExecutionResult {
         let (meta, data, _) = try readSnapshotBytes(id: id)
-        if createSafetySnapshotFirst {
-            _ = try? await createSnapshot(trigger: .preImport, password: nil, pin: true)
-        }
         let current = try await store.loadSnapshot()
         let preview = try UniversalImporter.inspectAndPreview(
             data: data,
@@ -141,7 +145,10 @@ public actor AutoBackupScheduler {
             password: password,
             existingSnapshot: current
         )
-        // Restoring a snapshot intentionally restores the exact point in time via cleanReplace.
+        guard preview.isNativeArchive, preview.checksumVerified else { throw ArchiveCodecError.checksumMismatch }
+        if createSafetySnapshotFirst {
+            _ = try await createSnapshot(trigger: .preImport, pin: true)
+        }
         return try await UniversalImporter.applyImport(
             report: preview,
             mode: .cleanReplace,
@@ -206,7 +213,7 @@ public actor AutoBackupScheduler {
         let evictIds = Set(toEvict.map(\.id))
         for victim in toEvict {
             let fileURL = store.backupsDirectory.appendingPathComponent(victim.fileName)
-            try? FileManager.default.removeItem(at: fileURL)
+            try FileManager.default.removeItem(at: fileURL)
         }
         list.removeAll { evictIds.contains($0.id) }
         try saveIndex(list)
@@ -215,10 +222,13 @@ public actor AutoBackupScheduler {
     private func reconcileDiskIndex() throws -> [BackupSnapshotMetadata] {
         let fm = FileManager.default
         var indexed: [BackupSnapshotMetadata] = []
-        if fm.fileExists(atPath: indexURL.path),
-           let data = try? Data(contentsOf: indexURL),
-           let decoded = try? decoder.decode([BackupSnapshotMetadata].self, from: data) {
-            indexed = decoded.filter { fm.fileExists(atPath: store.backupsDirectory.appendingPathComponent($0.fileName).path) }
+        if fm.fileExists(atPath: indexURL.path) {
+            let data = try Data(contentsOf: indexURL)
+            let decoded = try decoder.decode([BackupSnapshotMetadata].self, from: data)
+            indexed = decoded.filter {
+                !$0.fileName.contains("/") && $0.fileName.hasPrefix("pickbank_") && $0.fileName.hasSuffix(".json")
+                && fm.fileExists(atPath: store.backupsDirectory.appendingPathComponent($0.fileName).path)
+            }
         }
         return indexed
     }

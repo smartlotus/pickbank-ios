@@ -51,11 +51,20 @@ public enum ArchiveCodec {
     public static func decodeLosslessJSON(_ data: Data) throws -> (archive: PickBankArchiveV2, checksumValid: Bool) {
         let dec = JSONDecoder()
         let archive = try dec.decode(PickBankArchiveV2.self, from: data)
-        guard archive.format == PickBankArchiveV2.formatIdentifier else {
+        guard archive.format == PickBankArchiveV2.formatIdentifier, archive.schemaVersion == PickBankArchiveV2.currentSchemaVersion else {
             throw ArchiveCodecError.invalidFormat("不是有效的 PickBank v2 备份格式")
         }
         let recomputed = try canonicalSHA256(for: archive.payload)
-        return (archive, recomputed == archive.sha256)
+        if recomputed == archive.sha256 { return (archive, true) }
+        // v2.0 encoded the pet qualification set in unspecified order. Preserve
+        // the array order in the actual archive for the legacy checksum check.
+        if let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let payload = object["payload"] as? [String: Any] {
+            let original = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            let digest = SHA256.hash(data: original).map { String(format: "%02x", $0) }.joined()
+            return (archive, digest == archive.sha256)
+        }
+        return (archive, false)
     }
 
     // MARK: - Encrypted Backup (PBKDF2-SHA256 + AES-256-GCM)
@@ -68,6 +77,7 @@ public enum ArchiveCodec {
         let cleanPwd = password.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanPwd.isEmpty else { throw ArchiveCodecError.emptyPassword }
 
+        guard (10_000...2_000_000).contains(iterations) else { throw ArchiveCodecError.invalidFormat("无效的密钥派生参数") }
         let plaintext = try encodeLosslessJSON(snapshot: snapshot)
         var saltBytes = [UInt8](repeating: 0, count: 16)
         var ivBytes = [UInt8](repeating: 0, count: 12)
@@ -110,6 +120,9 @@ public enum ArchiveCodec {
         guard !cleanPwd.isEmpty else { throw ArchiveCodecError.emptyPassword }
         let backup = try JSONDecoder().decode(PickBankEncryptedBackup.self, from: data)
         guard backup.format == PickBankEncryptedBackup.formatIdentifier,
+              backup.version == 1, backup.meta.version == 1, backup.envelope.version == 1,
+              backup.meta.kdf == "PBKDF2-SHA-256", backup.envelope.algorithm == "AES-GCM",
+              (10_000...2_000_000).contains(backup.meta.iterations),
               let salt = Data(base64Encoded: backup.meta.salt),
               let iv = Data(base64Encoded: backup.envelope.iv),
               let combined = Data(base64Encoded: backup.envelope.ciphertext),

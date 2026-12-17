@@ -141,7 +141,16 @@ public struct HomeConsoleView: View {
                 viewModel.selectedWalletFilterId = id
             }
         } label: {
-            Label(title, systemImage: icon)
+            HStack(spacing: 6) {
+                if let id, let card = viewModel.snapshot.wallets.first(where: { $0.id == id })?.cardDesignId.flatMap({ designId in
+                    viewModel.catalog?.card(designId)
+                }) {
+                    CardexArtworkView(card: card, cornerRadius: 5).frame(width: 28, height: 18)
+                } else {
+                    Image(systemName: icon)
+                }
+                Text(title)
+            }
                 .font(SumFont.body(12, weight: selected ? .semibold : .regular))
                 .foregroundStyle(selected ? palette.ink : palette.textSecondary)
                 .padding(.horizontal, 12)

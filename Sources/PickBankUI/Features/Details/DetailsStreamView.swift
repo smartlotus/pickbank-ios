@@ -33,7 +33,7 @@ public struct DetailsStreamView: View {
         let grouped = groupByDay(filtered)
         let expSum = filtered.filter { $0.type == .expense }.reduce(Int64(0)) { $0 + $1.amountCents }
         let incSum = filtered.filter { $0.type == .income }.reduce(Int64(0)) { $0 + $1.amountCents }
-        let categoryChips = Array(Set(viewModel.snapshot.transactions.map {
+        let categoryChips = Array(Set(viewModel.filteredTransactions.map {
             $0.resolvedCategoryName(categoriesById: viewModel.categoriesById)
         })).sorted()
 

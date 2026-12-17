@@ -1,0 +1,124 @@
+{
+  "appVersion" : "2.0.0",
+  "exportedAt" : 125,
+  "format" : "pickbank-archive-v2",
+  "payload" : {
+    "budgets" : [
+
+    ],
+    "categories" : [
+
+    ],
+    "categoryLimits" : [
+
+    ],
+    "petState" : {
+      "acknowledgedMilestones" : [
+
+      ],
+      "customPets" : [
+
+      ],
+      "interactions" : [
+
+      ],
+      "profiles" : [
+
+      ],
+      "releasedRecords" : [
+
+      ],
+      "settings" : {
+        "animationsEnabled" : true,
+        "behaviorPreferences" : {
+          "allowWithKeyboard" : false,
+          "dualEncounters" : true,
+          "frequency" : "NATURAL",
+          "hapticsEnabled" : true,
+          "quietAtNight" : true,
+          "reduceMotion" : false
+        },
+        "budgetAmountCents" : 12000,
+        "budgetMode" : "DAILY",
+        "followRealCircadian" : true,
+        "globalEncountersEnabled" : true,
+        "isEnabled" : false,
+        "overspendStreak" : 0,
+        "updatedAt" : 1797317138162
+      },
+      "settlements" : [
+
+      ],
+      "slotState" : {
+        "qualifiedPetIds" : [
+
+        ],
+        "unlockedSlots" : 1
+      },
+      "timelines" : [
+
+      ],
+      "wallet" : {
+        "availableEnergy" : 0,
+        "lifetimeEarnedEnergy" : 0,
+        "updatedAt" : 1797317138162
+      }
+    },
+    "preferences" : {
+      "aiModelId" : "deepseek-chat",
+      "customAiBaseUrl" : "https:\/\/api.deepseek.com",
+      "language" : "zh",
+      "promptPresets" : [
+        {
+          "builtIn" : true,
+          "id" : "default",
+          "name" : "全景财务教练",
+          "prompt" : "请基于我提供的统计周期收支总额、分类占比与明细，给出克制、具体、可执行的消费节奏建议和预算提醒。"
+        },
+        {
+          "builtIn" : true,
+          "id" : "saving",
+          "name" : "极简攒钱体检",
+          "prompt" : "帮我识别本周期非必要支出与高频小额消耗，量化可节省空间，并给出下周控预算行动清单。"
+        }
+      ],
+      "selectedAiProviderName" : "DeepSeek",
+      "selectedPromptPresetId" : "default",
+      "themeMode" : "CLASSIC"
+    },
+    "recurringRules" : [
+
+    ],
+    "tags" : [
+
+    ],
+    "transactions" : [
+      {
+        "amountCents" : 1365,
+        "categoryNameSnapshot" : "未分类",
+        "createdAt" : 123,
+        "id" : "before",
+        "isDemo" : false,
+        "tagIds" : [
+
+        ],
+        "type" : 0,
+        "updatedAt" : 124,
+        "walletId" : "archive-account"
+      }
+    ],
+    "wallets" : [
+      {
+        "icon" : "wallet.bifold",
+        "id" : "archive-account",
+        "initialBalanceCents" : 0,
+        "isDefault" : false,
+        "name" : "Example",
+        "sortOrder" : 0
+      }
+    ]
+  },
+  "platform" : "iOS",
+  "schemaVersion" : 2,
+  "sha256" : "0fb42906fc0d9797d3f85a262a4cc14e9e196f41cdf8804d12d9dc8a1f35ceec"
+}

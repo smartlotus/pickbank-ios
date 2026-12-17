@@ -294,3 +294,31 @@ public struct IntegrityReport: Sendable, Hashable {
     public var fixedSortOrders: Int
     public var timestamp: Int64
 }
+
+extension PickBankLedgerSnapshot {
+    /// Imported data must be safe to index, bind to SQLite and sum in integer cents.
+    func validateForStorage() throws {
+        func unique(_ ids: [String]) -> Bool { Set(ids).count == ids.count && !ids.contains("") }
+        guard unique(categories.map(\.id)), unique(wallets.map(\.id)), unique(tags.map(\.id)), unique(tags.map(\.name)),
+              unique(transactions.map(\.id)), unique(budgets.map(\.id)), unique(recurringRules.map(\.id)),
+              unique(categoryLimits.map(\.categoryId)), unique(petState.timelines.map(\.petId)),
+              unique(petState.profiles.map(\.id)), unique(preferences.promptPresets.map(\.id)),
+              categories.allSatisfy({ Int32(exactly: $0.sortOrder) != nil }),
+              wallets.allSatisfy({ Int32(exactly: $0.sortOrder) != nil }),
+              budgets.allSatisfy({ Int32(exactly: $0.customDays) != nil }) else {
+            throw PickBankStoreError.validationError("备份中有重复、空白或无效的标识，未执行替换。")
+        }
+        guard recurringRules.allSatisfy({ $0.amountCents >= 0 }),
+              budgets.allSatisfy({ $0.amountCents >= 0 }),
+              categoryLimits.allSatisfy({ $0.monthlyLimitCents >= 0 }),
+              petState.settings.budgetAmountCents >= 0 else {
+            throw PickBankStoreError.validationError("备份中的预算、限额或固定账单金额无效。")
+        }
+        var total: Int64 = 0
+        for row in transactions {
+            let (sum, overflow) = total.addingReportingOverflow(row.amountCents)
+            guard !overflow, row.amountCents >= 0 else { throw PickBankStoreError.validationError("备份金额超出范围。") }
+            total = sum
+        }
+    }
+}
